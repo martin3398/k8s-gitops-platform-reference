@@ -166,6 +166,12 @@
     path "secret/data/dev/*" {
       capabilities = ["read"]
     }
+    path "database/creds/visit-gateway" {
+      capabilities = ["read"]
+    }
+    path "database/creds/visit-processor" {
+      capabilities = ["read"]
+    }
     EOF
   args:
     executable: /bin/bash
@@ -225,22 +231,6 @@
   changed_when: true
   no_log: true
 
-- name: Seed OpenBao visit-web DB secret
-  ansible.builtin.command: >-
-    {{ rke2_kubectl_path }} --kubeconfig {{ openbao_kubeconfig }} -n {{ openbao_namespace }}
-    exec {{ openbao_leader_pod }} -- env BAO_ADDR=http://127.0.0.1:8200 BAO_TOKEN={{ openbao_root_token | quote }}
-    bao kv put -mount=secret dev/apps/visit-demo/web DB_PASSWORD={{ openbao_db_password | quote }}
-  changed_when: true
-  no_log: true
-
-- name: Seed OpenBao visit-processing DB secret
-  ansible.builtin.command: >-
-    {{ rke2_kubectl_path }} --kubeconfig {{ openbao_kubeconfig }} -n {{ openbao_namespace }}
-    exec {{ openbao_leader_pod }} -- env BAO_ADDR=http://127.0.0.1:8200 BAO_TOKEN={{ openbao_root_token | quote }}
-    bao kv put -mount=secret dev/apps/visit-demo/processing DB_PASSWORD={{ openbao_db_password | quote }}
-  changed_when: true
-  no_log: true
-
 - name: Seed OpenBao Loki S3 credentials
   ansible.builtin.command: >-
     {{ rke2_kubectl_path }} --kubeconfig {{ openbao_kubeconfig }} -n {{ openbao_namespace }}
@@ -278,6 +268,165 @@
   ansible.builtin.command: >-
     {{ rke2_kubectl_path }} --kubeconfig {{ openbao_kubeconfig }} wait
     --for=condition=Ready --timeout=10m clustersecretstore/openbao
+  changed_when: false
+
+- name: Wait for Postgres app-user ExternalSecret to sync
+  ansible.builtin.command: >-
+    {{ rke2_kubectl_path }} --kubeconfig {{ openbao_kubeconfig }} -n data-postgres wait
+    --for=condition=Ready --timeout=5m externalsecret/app-user
+  register: openbao_pg_app_secret_wait
+  changed_when: false
+  retries: 12
+  delay: 5
+  until: openbao_pg_app_secret_wait.rc == 0
+
+- name: Wait for Postgres cluster bootstrap initialization
+  ansible.builtin.command: >-
+    {{ rke2_kubectl_path }} --kubeconfig {{ openbao_kubeconfig }} -n data-postgres wait
+    --for=condition=Initialized --timeout=10m clusters.postgresql.cnpg.io/postgres
+  register: openbao_pg_cluster_wait
+  changed_when: false
+  retries: 12
+  delay: 5
+  until: openbao_pg_cluster_wait.rc == 0
+
+- name: Determine Postgres primary pod name
+  ansible.builtin.shell: |
+    set -euo pipefail
+    primary="$( {{ rke2_kubectl_path }} --kubeconfig {{ openbao_kubeconfig }} -n data-postgres get cluster postgres -o jsonpath='{.status.targetPrimary}' 2>/dev/null || true)"
+    if [ -z "$primary" ]; then
+      primary="$( {{ rke2_kubectl_path }} --kubeconfig {{ openbao_kubeconfig }} -n data-postgres get cluster postgres -o jsonpath='{.status.currentPrimary}' 2>/dev/null || true)"
+    fi
+    if [ -z "$primary" ]; then
+      primary="postgres-1"
+    fi
+    echo "$primary"
+  args:
+    executable: /bin/bash
+  register: openbao_pg_primary_pod
+  changed_when: false
+
+- name: Wait for Postgres primary pod to be Ready
+  ansible.builtin.command: >-
+    {{ rke2_kubectl_path }} --kubeconfig {{ openbao_kubeconfig }} -n data-postgres wait
+    --for=condition=Ready --timeout=10m pod/{{ openbao_pg_primary_pod.stdout }}
+  register: openbao_pg_primary_ready
+  changed_when: false
+  retries: 12
+  delay: 5
+  until: openbao_pg_primary_ready.rc == 0
+
+- name: Ensure Postgres app user has CREATEROLE privilege
+  ansible.builtin.command: >-
+    {{ rke2_kubectl_path }} --kubeconfig {{ openbao_kubeconfig }} -n data-postgres
+    exec -c postgres {{ openbao_pg_primary_pod.stdout }} -- psql -U postgres -d app -c "ALTER ROLE app WITH CREATEROLE;"
+  register: openbao_pg_createrole
+  changed_when: true
+  retries: 6
+  delay: 5
+  until: openbao_pg_createrole.rc == 0
+
+- name: Ensure visits table and sequence exist in Postgres owned by app
+  ansible.builtin.command: >-
+    {{ rke2_kubectl_path }} --kubeconfig {{ openbao_kubeconfig }} -n data-postgres
+    exec -c postgres {{ openbao_pg_primary_pod.stdout }} -- psql -U postgres -d app -c "CREATE TABLE IF NOT EXISTS visits (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()); ALTER TABLE visits OWNER TO app;"
+  register: openbao_pg_visits_table
+  changed_when: true
+  retries: 6
+  delay: 5
+  until: openbao_pg_visits_table.rc == 0
+
+- name: Ensure OpenBao database secrets engine exists
+  ansible.builtin.shell: >-
+    {{ rke2_kubectl_path }} --kubeconfig {{ openbao_kubeconfig }} -n {{ openbao_namespace }}
+    exec {{ openbao_leader_pod }} -- env BAO_ADDR=http://127.0.0.1:8200 BAO_TOKEN={{ openbao_root_token | quote }}
+    bao secrets enable database >/dev/null 2>&1 || true
+  args:
+    executable: /bin/bash
+  changed_when: false
+  no_log: true
+
+- name: Configure OpenBao Postgres database connection
+  ansible.builtin.command: >-
+    {{ rke2_kubectl_path }} --kubeconfig {{ openbao_kubeconfig }} -n {{ openbao_namespace }}
+    exec {{ openbao_leader_pod }} -- env BAO_ADDR=http://127.0.0.1:8200 BAO_TOKEN={{ openbao_root_token | quote }}
+    bao write database/config/postgres
+    plugin_name=postgresql-database-plugin
+    allowed_roles=visit-gateway,visit-processor
+    connection_url=postgresql://{{ '{{' }}username{{ '}}' }}:{{ '{{' }}password{{ '}}' }}@postgres-rw.data-postgres.svc:5432/app?sslmode=disable
+    username=app
+    password={{ openbao_db_password | quote }}
+  register: openbao_pg_db_config
+  changed_when: true
+  retries: 6
+  delay: 5
+  until: openbao_pg_db_config.rc == 0
+  no_log: true
+
+- name: Configure OpenBao dynamic role for visit-gateway
+  ansible.builtin.shell: |
+    set -o pipefail
+    cat <<'EOF' | {{ rke2_kubectl_path }} --kubeconfig {{ openbao_kubeconfig }} -n {{ openbao_namespace }} exec -i {{ openbao_leader_pod }} -- env BAO_ADDR=http://127.0.0.1:8200 BAO_TOKEN={{ openbao_root_token | quote }} bao write database/roles/visit-gateway -
+    {
+      "db_name": "postgres",
+      "default_ttl": "1h",
+      "max_ttl": "24h",
+      "creation_statements": [
+        "CREATE ROLE \"{% raw %}{{name}}{% endraw %}\" WITH LOGIN PASSWORD '{% raw %}{{password}}{% endraw %}' VALID UNTIL '{% raw %}{{expiration}}{% endraw %}';",
+        "GRANT USAGE ON SCHEMA public TO \"{% raw %}{{name}}{% endraw %}\";",
+        "GRANT SELECT, INSERT ON visits TO \"{% raw %}{{name}}{% endraw %}\";",
+        "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO \"{% raw %}{{name}}{% endraw %}\";"
+      ],
+      "revocation_statements": [
+        "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM \"{% raw %}{{name}}{% endraw %}\";",
+        "REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM \"{% raw %}{{name}}{% endraw %}\";",
+        "REVOKE USAGE ON SCHEMA public FROM \"{% raw %}{{name}}{% endraw %}\";",
+        "DROP ROLE IF EXISTS \"{% raw %}{{name}}{% endraw %}\";"
+      ]
+    }
+    EOF
+  args:
+    executable: /bin/bash
+  changed_when: true
+  no_log: true
+
+- name: Configure OpenBao dynamic role for visit-processor
+  ansible.builtin.shell: |
+    set -o pipefail
+    cat <<'EOF' | {{ rke2_kubectl_path }} --kubeconfig {{ openbao_kubeconfig }} -n {{ openbao_namespace }} exec -i {{ openbao_leader_pod }} -- env BAO_ADDR=http://127.0.0.1:8200 BAO_TOKEN={{ openbao_root_token | quote }} bao write database/roles/visit-processor -
+    {
+      "db_name": "postgres",
+      "default_ttl": "1h",
+      "max_ttl": "24h",
+      "creation_statements": [
+        "CREATE ROLE \"{% raw %}{{name}}{% endraw %}\" WITH LOGIN PASSWORD '{% raw %}{{password}}{% endraw %}' VALID UNTIL '{% raw %}{{expiration}}{% endraw %}';",
+        "GRANT USAGE ON SCHEMA public TO \"{% raw %}{{name}}{% endraw %}\";",
+        "GRANT SELECT, INSERT ON visits TO \"{% raw %}{{name}}{% endraw %}\";",
+        "GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO \"{% raw %}{{name}}{% endraw %}\";"
+      ],
+      "revocation_statements": [
+        "REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM \"{% raw %}{{name}}{% endraw %}\";",
+        "REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM \"{% raw %}{{name}}{% endraw %}\";",
+        "REVOKE USAGE ON SCHEMA public FROM \"{% raw %}{{name}}{% endraw %}\";",
+        "DROP ROLE IF EXISTS \"{% raw %}{{name}}{% endraw %}\";"
+      ]
+    }
+    EOF
+  args:
+    executable: /bin/bash
+  changed_when: true
+  no_log: true
+
+- name: Restart External Secrets controller to sync dynamic database ExternalSecrets
+  ansible.builtin.command: >-
+    {{ rke2_kubectl_path }} --kubeconfig {{ openbao_kubeconfig }} rollout restart
+    deploy/external-secrets-external-secrets -n external-secrets
+  changed_when: true
+
+- name: Wait for External Secrets controller rollout after dynamic DB config
+  ansible.builtin.command: >-
+    {{ rke2_kubectl_path }} --kubeconfig {{ openbao_kubeconfig }} rollout status
+    deploy/external-secrets-external-secrets -n external-secrets --timeout=5m
   changed_when: false
 
 - name: Report OpenBao bootstrap completion

@@ -22,4 +22,4 @@ spec:
       - name: ghcr-pull
     image:
       repository: ghcr.io/martin3398/visit-processor # {"$imagepolicy": "flux-system:visit-processor:name"}
-      tag: 20261029104112-5fef63d0 # {"$imagepolicy": "flux-system:visit-processor:tag"}
+      tag: 20261128231721-82f9ae30 # {"$imagepolicy": "flux-system:visit-processor:tag"}

@@ -62,7 +62,7 @@ func main() {
 	db := openDB(cfg)
 	defer db.Close()
 
-	if err := ensureVisitsTable(db); err != nil {
+	if err := verifyVisitsTable(db); err != nil {
 		log.Fatalf("db init error: %v", err)
 	}
 
@@ -375,15 +375,10 @@ func openDB(cfg config) *sql.DB {
 	return db
 }
 
-func ensureVisitsTable(db *sql.DB) error {
+func verifyVisitsTable(db *sql.DB) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err := db.ExecContext(ctx, `
-CREATE TABLE IF NOT EXISTS visits (
-  id BIGSERIAL PRIMARY KEY,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-`)
+	_, err := db.ExecContext(ctx, "SELECT 1 FROM visits LIMIT 1")
 	return err
 }
 

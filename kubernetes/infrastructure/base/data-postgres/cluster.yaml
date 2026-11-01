@@ -32,6 +32,17 @@ spec:
       owner: app
       secret:
         name: app-user
+      postInitApplicationSQL:
+        - CREATE TABLE IF NOT EXISTS visits (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+        - ALTER TABLE visits OWNER TO app;
+  managed:
+    roles:
+      - name: app
+        ensure: present
+        login: true
+        superuser: false
+        createdb: true
+        createrole: true
   backup:
     barmanObjectStore:
       destinationPath: s3://postgres-backups/
