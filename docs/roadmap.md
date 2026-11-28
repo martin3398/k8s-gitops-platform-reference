@@ -11,102 +11,65 @@ Each future task is structured with explicit objectives, affected files, impleme
 ┌──────────────────────────────────────────────────────────────────────────────────┐
 │                            STATUS SUMMARY BY PHASE                               │
 ├──────────────────────────┬──────────────────────────┬────────────────────────────┤
-│ Phase 1: Infra & RKE2    │ Phase 2: GitOps & Edge   │ Phase 3: Stateful Services │
-│ Status: COMPLETE (Done)  │ Status: COMPLETE (Done)  │ Status: IN PROGRESS        │
-├──────────────────────────┼──────────────────────────┼────────────────────────────┤
-│ Phase 4: Resilience & Sec│ Phase 5: RKE2 Migration  │ Phase 6: Gateway API Edge  │
-│ Status: IN PROGRESS      │ Status: COMPLETE (Done)  │ Status: COMPLETE (Done)    │
-└──────────────────────────┴──────────────────────────┴────────────────────────────┘
+│ Phase 1: Foundation      │ Phase 2: Data & Events   │ Phase 3: Security & SRE    │
+│ Status: COMPLETE (Done)  │ Status: IN PROGRESS      │ Status: IN PROGRESS        │
+├──────────────────────────┴──────────────────────────┴────────────────────────────┤
+│ Phase 4: Business Continuity & Disaster Recovery (BC/DR)                         │
+│ Status: IN PROGRESS (Active Focus)                                               │
+└──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
 ## Implemented Work (Done)
 
-- **Phase 1 (Infrastructure & Cluster Foundation)**:
-  - OpenTofu: VPC with 3 private node subnets, 1 public NAT subnet, security groups, IAM instance profile for SSM, and 6 EC2 instances (`t3.large`).
-  - Ansible: Host OS tuning, kernel modules (`overlay`, `br_netfilter`), sysctl, swap disabled, and SSM inventory generation.
-  - RKE2: 3-node HA control plane (embedded etcd) + 3 worker nodes with bundled Cilium CNI.
-  - Remote state: OpenTofu remote S3 backend with DynamoDB locking.
-- **Phase 2 (GitOps & Workload Delivery)**:
-  - Flux v2: Staged Kustomization architecture with dependency tracking (`dependsOn`).
-  - GitHub Actions: CI checks and image build/push to GHCR.
-  - Flux Image Automation: `ImageRepository`, `ImagePolicy`, and `ImageUpdateAutomation` committing image tags back to Git.
+- **Phase 1 (Cluster Foundation, Edge & GitOps Delivery)**:
+  - Infrastructure: OpenTofu AWS VPC with 3 private node subnets, public NAT subnet, security groups, IAM instance profile for SSM, and 6 EC2 instances (`t3.large`).
+  - Host OS Tuning & Hardening: Ansible OS tuning, kernel modules (`overlay`, `br_netfilter`), sysctl, swap disabled, and SSM inventory generation.
+  - Kubernetes Runtime: 3-node HA control plane (embedded etcd) + 3 worker nodes running RKE2 with bundled Cilium CNI (migrated from kubeadm).
+  - Cilium Gateway API Edge: Edge exposure on worker host port 30080 mapped to public AWS NLB via Cilium Gateway API (migrated from `ingress-nginx`).
+  - Remote State: OpenTofu remote S3 backend with DynamoDB locking.
+  - Flux v2 GitOps: Staged Kustomization architecture with dependency tracking (`dependsOn`).
+  - Workload Delivery: GitHub Actions CI image builds/pushes to GHCR and Flux Image Automation (`ImageRepository`, `ImagePolicy`, `ImageUpdateAutomation`) committing tags back to Git.
   - Visit Demo Application: `visit-ui` (React Router SSR), `visit-gateway` (Go API), `visit-processor` (Go Kafka consumer/PG writer), `visit-loadgen` (Go load generator).
-- **Phase 3 Baselines & Hardening (Stateful Services & Observability)**:
-  - Ceph / Rook: 3 worker NVMe OSDs (`/dev/nvme1n1`), `ceph-block` default StorageClass, and Loki RGW S3 object store.
-  - Postgres (`TASK-P3-01`): CloudNativePG 3-instance HA cluster on `ceph-block` with continuous WAL archiving and daily base backups (`ScheduledBackup`) to Ceph RGW `s3://postgres-backups/`.
-  - OpenBao & External Secrets (`TASK-P3-02`): HA 3-pod Raft cluster on `ceph-block`, External Secrets Operator syncing to K8s Secrets, and automated scheduled Raft snapshots to Ceph RGW `s3://openbao-backups/` with Ansible restore automation (auto-unseal dropped in favor of procedural Ansible unseal automation).
-  - Kafka & Transactional DLQ (`TASK-P3-06`): Strimzi KRaft 3-node HA cluster on `ceph-block` with `visits.requested` topic (30 partitions), `visits.dead-letter` DLQ topic (30 partitions, 14-day retention), fast-path poison pill isolation, 3 explicit retries (4 total attempts) with linear stepped backoff, and isolated PostgreSQL database transactions (`sql.Tx`).
-  - Observability: `kube-prometheus-stack`, Promtail, distributed Loki on Ceph S3, Prometheus Kafka Exporter, Prometheus Adapter with HPA on `kafka_consumergroup_lag_sum`.
 
-- **Phase 4 (Resilience, Policy & Security)**:
-  - Cilium East-West Network Isolation (`TASK-P4-02`): 2-Tier Defense-in-Depth network policies combining global platform guardrails (`CiliumClusterwideNetworkPolicy`) for CoreDNS, kubelet health probes, and AWS IMDSv1 protection with service-owned least-privilege micro-segmentation (`CiliumNetworkPolicy`) for Postgres, Kafka mTLS, OpenBao API/Raft, and visit microservices.
-  - Pod Security Standards & Kyverno Enforce Mode (`TASK-P4-03`): Three-tier Kubernetes Pod Security Standards admission (`restricted` on application namespaces, `baseline` on data platform/gateway namespaces, `privileged` with baseline warnings on storage/telemetry daemons), Kyverno policies switched to `validationFailureAction: Enforce`, and hardened non-root security contexts (`RuntimeDefault` seccomp, drop `ALL` capabilities, read-only root filesystems with `/tmp` emptyDir) across all application microservices.
-  - Grafana Platform Dashboards Coverage (`TASK-P4-05`): Expanded Grafana dashboard coverage with 4 auto-discovered ConfigMaps (`grafana_dashboard: "1"`) providing real-time visibility into Rook-Ceph storage & OSD health, CloudNativePG cluster performance & replication lag, Strimzi Kafka brokers, topics & consumer group lag, and Cilium Gateway API traffic, latency & HTTP error rates.
+- **Phase 2 (Stateful Data Platform & Enterprise Secrets)**:
+  - Ceph / Rook Storage Baseline: 3 worker NVMe OSDs (`/dev/nvme1n1`), `ceph-block` default StorageClass, and Loki RGW S3 object store.
+  - PostgreSQL HA Cluster (`TASK-P2-01`): CloudNativePG 3-instance HA cluster on `ceph-block` with continuous WAL archiving and daily base backups (`ScheduledBackup`) to Ceph RGW `s3://postgres-backups/`.
+  - OpenBao & External Secrets (`TASK-P2-02`): HA 3-pod Raft cluster on `ceph-block`, External Secrets Operator syncing to K8s Secrets, and automated scheduled Raft snapshots to Ceph RGW `s3://openbao-backups/` with Ansible restore automation.
+  - OpenBao Dynamic PostgreSQL Engine (`TASK-P2-03`): OpenBao `database` secrets engine issuing short-lived credentials for `visit-gateway` and `visit-processor`, ESO `VaultDynamicSecret` generators, automated 45-minute secret rotation, and drop-safe schema ownership.
+  - Strimzi Kafka KRaft Listener Security & ACLs (`TASK-P2-04`): Strimzi KRaft 3-node HA cluster on `ceph-block`, mTLS client authentication on port 9093 with dynamic cert reload, and least-privilege `KafkaUser` ACLs.
+  - Kafka Dead Letter Queue (DLQ) & Retry Architecture (`TASK-P2-05`): Dedicated `visits.dead-letter` topic (30 partitions, 14-day retention), fast-path poison pill isolation, 3 explicit retries (4 total attempts) with linear stepped backoff, and isolated PostgreSQL database transactions (`sql.Tx`).
 
-- **Phase 5 (RKE2 Migration)**:
-  - Migrated cluster bootstrap and runtime from kubeadm to RKE2.
-- **Phase 6 (Gateway API Edge Migration)**:
-  - Migrated edge exposure from `ingress-nginx` to Cilium Gateway API on worker host port 30080 mapped to public AWS NLB.
+- **Phase 3 (Platform Security, Governance & SRE Observability)**:
+  - Observability Telemetry Baseline: `kube-prometheus-stack`, Promtail, distributed Loki on Ceph S3, Prometheus Kafka Exporter, Prometheus Adapter with HPA on `kafka_consumergroup_lag_sum`.
+  - Cilium East-West Network Policies (`TASK-P3-01`): 2-Tier Defense-in-Depth network policies combining global platform guardrails (`CiliumClusterwideNetworkPolicy`) for CoreDNS, kubelet health probes, and AWS IMDSv1 protection with service-owned least-privilege micro-segmentation (`CiliumNetworkPolicy`) for Postgres, Kafka mTLS, OpenBao API/Raft, and visit microservices.
+  - Pod Security Standards & Kyverno Enforce Mode (`TASK-P3-02`): Three-tier Kubernetes Pod Security Standards admission (`restricted` on application namespaces, `baseline` on data platform/gateway namespaces, `privileged` with baseline warnings on storage/telemetry daemons), Kyverno policies switched to `validationFailureAction: Enforce`, and hardened non-root security contexts across all application microservices.
+  - Grafana Platform Dashboards Coverage (`TASK-P3-03`): Expanded Grafana dashboard coverage with 4 auto-discovered ConfigMaps (`grafana_dashboard: "1"`) providing real-time visibility into Rook-Ceph storage & OSD health, CloudNativePG cluster performance & replication lag, Strimzi Kafka brokers, topics & consumer group lag, and Cilium Gateway API traffic, latency & HTTP error rates.
 
 ---
 
-## On-Premise Two-Tier Backup & Disaster Recovery Architecture (Concept)
-
-This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup Architecture**. Generic volume backup tools (like Velero) are intentionally omitted in favor of GitOps manifest reconciliation paired with application-consistent object store backups.
-
-> [!NOTE]
-> **Lab Architecture Boundary**: For this dev/showcase platform, the in-cluster Rook-Ceph RGW (`s3://`) serves as the central Tier 1 backup destination for all components (PostgreSQL WAL/Base, OpenBao Raft snapshots, Kafka archives, and etcd snapshots). In a multi-site production environment, Tier 2 off-cluster replication (RGW multi-site sync or off-site rclone/rsync to remote MinIO / cloud S3) is layered on top to prevent in-cluster storage single points of failure.
-
-```
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                               TIER 1: LOCAL CLUSTER BACKUPS                            │
-├──────────────────────┬────────────────────────────┬────────────────────────────────────┤
-│ Component            │ Storage Target             │ Backup Mechanism                   │
-├──────────────────────┼────────────────────────────┼────────────────────────────────────┤
-│ Cluster Manifests    │ Git Repository             │ Flux v2 GitOps Reconciliation      │
-│ PostgreSQL           │ Ceph RGW s3://postgres-backups/ │ CloudNativePG / Barman (WAL + Base)│
-│ OpenBao (Vault)      │ Ceph RGW s3://openbao-backups/  │ CronJob Raft Snapshot (.snap)      │
-│ Kafka Topics / Events│ Ceph RGW s3://kafka/       │ S3 Archiving Connector / CronJob   │
-│ RKE2 Control Plane   │ Host / Ceph RGW s3://etcd/ │ Native RKE2 etcd Automated Snapshot│
-└──────────────────────┴────────────────────────────┴────────────────────────────────────┘
-                                        │
-                                        ▼
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                        TIER 2: OFF-CLUSTER DISASTER RECOVERY (CONCEPT)                 │
-├────────────────────────────────────────────────────────────────────────────────────────┤
-│ 1. Ceph RGW Multi-Site Sync: Native active-passive S3 bucket replication to secondary  │
-│    datacenter or off-site MinIO / object storage cluster.                              │
-│ 2. Off-Site Storage Sync: Automated rclone / rsync cron from secure backup bastion to  │
-│    remote NAS, tape archive, or cold offsite target.                                   │
-│ 3. Ceph RBD Mirroring: Asynchronous block-level pool replication for raw persistent   │
-│    volumes via rbd-mirror daemon.                                                      │
-└────────────────────────────────────────────────────────────────────────────────────────┘
-```
-
----
-
-# Phase 3 - Stateful & Secrets Hardening Backlog
+# Phase 2 - Stateful Data Platform & Enterprise Secrets Backlog
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                            PHASE 3 TASKS                                    │
+│                            PHASE 2 TASKS                                    │
 ├──────────────┬─────────────────────────────────────────────┬────────────────┤
 │ ID           │ Task Title                                  │ Priority       │
 ├──────────────┼─────────────────────────────────────────────┼────────────────┤
-│ TASK-P3-02   │ OpenBao Scheduled Raft Snapshots to Ceph RGW│ COMPLETE (Done)│
-│ TASK-P3-04   │ OpenBao Dynamic Postgres Secrets Engine     │ COMPLETE (Done)│
-│ TASK-P3-05   │ Kafka Listener Security (mTLS) & ACLs       │ COMPLETE (Done)│
-│ TASK-P3-06   │ Dead Letter Queue (DLQ) for Visit Events    │ COMPLETE (Done)│
-│ TASK-P3-07   │ Ceph OSD Failure Drill & S3 Retention Policy│ Low            │
-│ TASK-P3-08   │ Kafka Event Stream Archiving to Ceph RGW S3 │ Medium         │
+│ TASK-P2-01   │ Postgres HA Cluster on Ceph & WAL Archiving │ COMPLETE (Done)│
+│ TASK-P2-02   │ OpenBao Scheduled Raft Snapshots to Ceph RGW│ COMPLETE (Done)│
+│ TASK-P2-03   │ OpenBao Dynamic Postgres Secrets Engine     │ COMPLETE (Done)│
+│ TASK-P2-04   │ Kafka Listener Security (mTLS) & ACLs       │ COMPLETE (Done)│
+│ TASK-P2-05   │ Dead Letter Queue (DLQ) for Visit Events    │ COMPLETE (Done)│
+│ TASK-P2-06   │ Ceph OSD Failure Drill & S3 Retention Policy│ Low            │
+│ TASK-P2-07   │ Kafka Event Stream Archiving to Ceph RGW S3 │ Medium         │
 └──────────────┴─────────────────────────────────────────────┴────────────────┘
 ```
 
 ---
 
-### `TASK-P3-02`: OpenBao Scheduled Raft Snapshots to Ceph RGW (Complete)
+### `TASK-P2-02`: OpenBao Scheduled Raft Snapshots to Ceph RGW (Complete)
 
 - **Objective**: Implement automated periodic Raft snapshots of OpenBao state with local on-prem object storage in Ceph RGW (`s3://openbao-backups/`).
 - **Affected Files**:
@@ -134,7 +97,7 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
 
 ---
 
-### `TASK-P3-04`: OpenBao Dynamic Postgres Secrets Engine (Complete)
+### `TASK-P2-03`: OpenBao Dynamic Postgres Secrets Engine (Complete)
 
 - **Objective**: Replace static Postgres credentials with OpenBao's PostgreSQL secrets engine to issue dynamic, short-lived database credentials for application consumers.
 - **Affected Files**:
@@ -164,11 +127,10 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
 - **Acceptance Criteria**:
   - OpenBao dynamically provisions temporary Postgres users and revokes them upon TTL expiry.
   - `visit-gateway` and `visit-processor` connect cleanly with dynamic credentials.
-  - Automated verification passes in `ansible/playbooks/verify.yml`.
 
 ---
 
-### `TASK-P3-05`: Kafka Listener Security (mTLS) & ACLs (Complete)
+### `TASK-P2-04`: Kafka Listener Security (mTLS) & ACLs (Complete)
 
 - **Objective**: Secure Strimzi Kafka cluster communications by enabling Mutual TLS (mTLS) client authentication on internal listener port 9093, disabling unauthenticated plaintext traffic, and establishing least-privilege topic and group access via `KafkaUser` ACLs.
 - **Affected Files**:
@@ -203,10 +165,9 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
   - `visit-processor` consumes with group `visit-processor-v1` and routes failures to `visits.dead-letter` under mTLS.
   - Automated verification passes in `ansible/playbooks/verify.yml`.
 
-
 ---
 
-### `TASK-P3-06`: Dead Letter Queue (DLQ) for Visit Event Processing (Complete)
+### `TASK-P2-05`: Dead Letter Queue (DLQ) for Visit Event Processing (Complete)
 
 - **Objective**: Implement dead letter queueing in Kafka and transactional error handling in `visit-processor` so unprocessable/poison messages and exhausted database failures are preserved in a dedicated `visits.dead-letter` topic without stalling the consumer group lag.
 - **Affected Files**:
@@ -231,14 +192,13 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
   - Consumer group offset on `visits.requested` commits cleanly, preventing lag stalls or infinite retry loops.
   - Strimzi validates `visits.dead-letter` topic health in `ansible/playbooks/verify.yml`.
 
-
 ---
 
-### `TASK-P3-07`: Ceph OSD Failure Drill & S3 Retention Policy
+### `TASK-P2-06`: Ceph OSD Failure Drill & S3 Retention Policy
 
 - **Objective**: Hardening drill for Ceph storage and lifecycle management for Loki log chunk objects.
 - **Affected Files**:
-  - `kubernetes/infrastructure/base/data-ceph/cephobjectstore-loki.yaml`
+  - `kubernetes/infrastructure/base/data-ceph/cephobjectstore.yaml`
   - `docs/ceph-runbook.md`
 - **Implementation Steps**:
   1. Configure RGW bucket lifecycle rules on `loki` bucket (e.g. expire log chunks after 14 days).
@@ -249,7 +209,7 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
 
 ---
 
-### `TASK-P3-08`: Kafka Event Stream Archiving to Ceph RGW S3
+### `TASK-P2-07`: Kafka Event Stream Archiving to Ceph RGW S3
 
 - **Objective**: Establish long-term event archiving by exporting committed Kafka topic records (`visits.requested`, `visits.dead-letter`) into Ceph RGW object storage (`s3://kafka-archive/`) to decouple retention from local NVMe OSD disk capacity.
 - **Affected Files**:
@@ -267,25 +227,24 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
 
 ---
 
-# Phase 4 - Resilience, Policy & Security Backlog
+# Phase 3 - Platform Security, Governance & SRE Observability Backlog
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                            PHASE 4 TASKS                                    │
+│                            PHASE 3 TASKS                                    │
 ├──────────────┬─────────────────────────────────────────────┬────────────────┤
 │ ID           │ Task Title                                  │ Priority       │
 ├──────────────┼─────────────────────────────────────────────┼────────────────┤
-│ TASK-P4-02   │ Cilium Network Policies (East-West Isolation│ COMPLETE (Done)│
-│ TASK-P4-03   │ Pod Security Standards & Kyverno Enforce    │ COMPLETE (Done)│
-│ TASK-P4-05   │ Grafana Platform Dashboards Coverage        │ COMPLETE (Done)│
-│ TASK-P4-06   │ RKE2 etcd Automated Snapshots & Retention   │ Medium         │
-│ TASK-P4-07   │ Automated Backup & PITR Restore Drill       │ Medium         │
+│ TASK-P3-01   │ Cilium Network Policies (East-West Isolation│ COMPLETE (Done)│
+│ TASK-P3-02   │ Pod Security Standards & Kyverno Enforce    │ COMPLETE (Done)│
+│ TASK-P3-03   │ Grafana Platform Dashboards Coverage        │ COMPLETE (Done)│
+│ TASK-P3-04   │ Platform SRE Multi-Burn-Rate Alerting Rules │ Medium         │
 └──────────────┴─────────────────────────────────────────────┴────────────────┘
 ```
 
 ---
 
-### `TASK-P4-02`: Cilium Network Policies (East-West Isolation) (Complete)
+### `TASK-P3-01`: Cilium Network Policies (East-West Isolation) (Complete)
 
 - **Objective**: Implement least-privilege network segmentation across all namespaces using a 2-Tier Defense-in-Depth model with `CiliumClusterwideNetworkPolicy` and namespaced `CiliumNetworkPolicy`.
 - **Affected Files**:
@@ -322,7 +281,7 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
 
 ---
 
-### `TASK-P4-03`: Pod Security Standards & Kyverno Enforce Mode (Complete)
+### `TASK-P3-02`: Pod Security Standards & Kyverno Enforce Mode (Complete)
 
 - **Objective**: Enforce Kubernetes Pod Security Standards (`baseline` / `restricted`) and switch Kyverno policies to `Enforce` mode.
 - **Affected Files**:
@@ -369,10 +328,9 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
   - All existing platform and application workloads remain healthy.
   - Automated verification passes in `ansible/playbooks/verify.yml`.
 
-
 ---
 
-### `TASK-P4-05`: Grafana Platform Dashboards Coverage (Complete)
+### `TASK-P3-03`: Grafana Platform Dashboards Coverage (Complete)
 
 - **Objective**: Expand Grafana dashboard coverage to provide deep visibility into Ceph storage, CloudNativePG, Strimzi Kafka, and Gateway API traffic.
 - **Affected Files**:
@@ -396,7 +354,103 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
 
 ---
 
-### `TASK-P4-06`: RKE2 etcd Automated Snapshots & Retention
+### `TASK-P3-04`: Platform SRE Multi-Burn-Rate Alerting Rules (PrometheusRule)
+
+- **Objective**: Operationalize SRE principles by deploying declarative `PrometheusRule` alerting resources with multi-window multi-burn-rate logic for core platform capabilities (Gateway API, Ceph storage, Postgres, Kafka).
+- **Affected Files**:
+  - `kubernetes/infrastructure/base/observability/alerts/rules-platform.yaml` (new)
+  - `kubernetes/infrastructure/base/observability/alerts/kustomization.yaml` (new)
+  - `kubernetes/infrastructure/base/observability/kustomization.yaml`
+  - `ansible/playbooks/verify.yml`
+  - `docs/observability-runbook.md`
+- **Implementation Steps**:
+  1. Define `PrometheusRule` custom resources auto-discovered by the Prometheus Operator in `monitoring`.
+  2. Implement SRE multi-window burn rate alerts for Cilium Gateway API (SLO: 99.9% 5xx availability).
+  3. Implement critical infrastructure alerts: Ceph `HEALTH_ERR` / degraded PGs, CloudNativePG high replication lag (>60s) / primary failover, and Kafka consumer group lag spikes (`visits.requested` / DLQ growth).
+  4. Integrate alert rule syntax validation into `ansible/playbooks/verify.yml`.
+  5. Document alert triage runbooks in `docs/observability-runbook.md`.
+- **Acceptance Criteria**:
+  - Prometheus discovers and validates all alerting rules without syntax errors.
+  - Alert rules correctly link to Grafana dashboard URLs for one-click operator triage.
+
+---
+
+# Phase 4 - Business Continuity & Disaster Recovery (BC/DR)
+
+## On-Premise Two-Tier Backup & Disaster Recovery Architecture (Concept)
+
+This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup Architecture**. Disaster recovery combines GitOps manifest reconciliation, application-consistent object store backups, and **Velero** cluster-wide state and CSI volume snapshot orchestration.
+
+> [!NOTE]
+> **Lab Architecture Boundary**: For this dev/showcase platform, the in-cluster Rook-Ceph RGW (`s3://`) serves as the central Tier 1 backup destination for all components (PostgreSQL WAL/Base, OpenBao Raft snapshots, Kafka archives, etcd snapshots, and Velero cluster backups). In a multi-site production environment, Tier 2 off-cluster replication (RGW multi-site sync or off-site rclone/rsync to remote MinIO / cloud S3) is layered on top to prevent in-cluster storage single points of failure.
+
+```
+┌────────────────────────────────────────────────────────────────────────────────────────┐
+│                               TIER 1: LOCAL CLUSTER BACKUPS                            │
+├──────────────────────┬────────────────────────────┬────────────────────────────────────┤
+│ Component            │ Storage Target             │ Backup Mechanism                   │
+├──────────────────────┼────────────────────────────┼────────────────────────────────────┤
+│ Cluster Manifests    │ Git Repository             │ Flux v2 GitOps Reconciliation      │
+│ Persistent Volumes   │ Ceph OSD Pool (Local CoW)  │ CSI VolumeSnapshot (CoW Rollback)  │
+│ Cluster State & PVs  │ Ceph RGW s3://velero/      │ Velero (State + CSI Snapshots)     │
+│ PostgreSQL           │ Ceph RGW s3://postgres-backups/ │ CloudNativePG / Barman (WAL + Base)│
+│ OpenBao (Vault)      │ Ceph RGW s3://openbao-backups/  │ CronJob Raft Snapshot (.snap)      │
+│ Kafka Topics / Events│ Ceph RGW s3://kafka/       │ S3 Archiving Connector / CronJob   │
+│ RKE2 Control Plane   │ Host / Ceph RGW s3://etcd/ │ Native RKE2 etcd Automated Snapshot│
+└──────────────────────┴────────────────────────────┴────────────────────────────────────┘
+                                        │
+                                        ▼
+┌────────────────────────────────────────────────────────────────────────────────────────┐
+│                        TIER 2: OFF-CLUSTER DISASTER RECOVERY (CONCEPT)                 │
+├────────────────────────────────────────────────────────────────────────────────────────┤
+│ 1. Ceph RGW Multi-Site Sync: Native active-passive S3 bucket replication to secondary  │
+│    datacenter or off-site MinIO / object storage cluster.                              │
+│ 2. Off-Site Storage Sync: Automated rclone / rsync cron from secure backup bastion to  │
+│    remote NAS, tape archive, or cold offsite target.                                   │
+│ 3. Ceph RBD Mirroring: Asynchronous block-level pool replication for raw persistent   │
+│    volumes via rbd-mirror daemon.                                                      │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                            PHASE 4 TASKS                                    │
+├──────────────┬─────────────────────────────────────────────┬────────────────┤
+│ ID           │ Task Title                                  │ Priority       │
+├──────────────┼─────────────────────────────────────────────┼────────────────┤
+│ TASK-P4-01   │ Rook-Ceph CSI VolumeSnapshotClass & Drill   │ Medium         │
+│ TASK-P4-02   │ RKE2 etcd Automated Snapshots & Retention   │ Medium         │
+│ TASK-P4-03   │ Automated Backup & PITR Restore Drill       │ Medium         │
+│ TASK-P4-04   │ Velero Cluster DR & Volume Snapshots        │ Medium         │
+└──────────────┴─────────────────────────────────────────────┴────────────────┘
+```
+
+---
+
+### `TASK-P4-01`: Rook-Ceph CSI VolumeSnapshotClass & Snapshot Drill
+
+- **Objective**: Establish Kubernetes CSI storage snapshot capabilities for Rook-Ceph RBD block volumes to enable instantaneous pre-upgrade rollback anchors and zero-copy test cloning.
+- **Affected Files**:
+  - `kubernetes/infrastructure/base/data-ceph/volumesnapshotclass.yaml` (new)
+  - `kubernetes/infrastructure/base/data-ceph/kustomization.yaml`
+  - `ansible/playbooks/verify.yml`
+  - `Taskfile.yml`
+  - `docs/ceph-runbook.md`
+- **Implementation Steps**:
+  1. Define a cluster-scoped `VolumeSnapshotClass` named `ceph-block-snapshot` referencing `rook-ceph.rbd.csi.ceph.com` with `deletionPolicy: Delete`.
+  2. Verify that RKE2's bundled `external-snapshotter` controller discovers the class and binds with Rook's `csi-snapshotter` sidecar.
+  3. Implement an automated drill (in Ansible/Taskfile) that provisions a test PVC, writes sample data, executes a `VolumeSnapshot`, provisions a cloned PVC from the `dataSource`, verifies file checksums, and cleans up.
+  4. Document snapshot workflows and rollback procedures in `docs/ceph-runbook.md`.
+- **Acceptance Criteria**:
+  - `VolumeSnapshotClass` is reconcilable via Flux under `infrastructure-data-ceph`.
+  - Creating a `VolumeSnapshot` against a live PVC transitions to `readyToUse: true` within seconds.
+  - Restoring a new PVC from the snapshot succeeds and retains original filesystem data.
+
+---
+
+### `TASK-P4-02`: RKE2 etcd Automated Snapshots & Retention
 
 - **Objective**: Configure automated scheduled etcd snapshots with retention policy directly in RKE2 server configuration.
 - **Affected Files**:
@@ -412,7 +466,7 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
 
 ---
 
-### `TASK-P4-07`: Automated Backup & PITR Restore Verification Drill
+### `TASK-P4-03`: Automated Backup & PITR Restore Verification Drill
 
 - **Objective**: Automate disaster recovery validation by providing a non-destructive restore drill that tests Point-In-Time Recovery (PITR) against the S3 Barman object store.
 - **Affected Files**:
@@ -429,4 +483,29 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
   - Restore drill executes end-to-end without manual intervention.
   - Asserts database consistency and logs backup age and recovery time.
 
+---
 
+### `TASK-P4-04`: Velero Cluster-Wide Disaster Recovery & Volume Snapshot Orchestration
+
+- **Objective**: Deploy Velero with S3 object storage in Ceph RGW (`s3://velero/`) and CSI volume snapshot integration (`ceph-block-snapshot`) to orchestrate unified cluster-wide backup, scheduled stateful namespace backups with quiesce hooks, and automated disaster recovery restore drills.
+- **Affected Files**:
+  - `kubernetes/infrastructure/base/core-services/backup/velero/objectbucketclaim.yaml` (new)
+  - `kubernetes/infrastructure/base/core-services/backup/velero/helmrelease-velero.yaml` (new)
+  - `kubernetes/infrastructure/base/core-services/backup/velero/schedule-platform.yaml` (new)
+  - `kubernetes/infrastructure/base/core-services/backup/velero/kustomization.yaml` (new)
+  - `kubernetes/clusters/dev/kustomization-infrastructure-core.yaml`
+  - `ansible/playbooks/verify.yml`
+  - `Taskfile.yml`
+  - `docs/velero-runbook.md`
+  - `docs/roadmap.md`
+- **Implementation Steps**:
+  1. Provision dedicated S3 bucket in Ceph RGW via `ObjectBucketClaim` `velero` in `velero` namespace.
+  2. Deploy Velero Helm release (Flux v2) configured with `velero-plugin-for-aws` (S3 compatible for Ceph RGW) for `BackupStorageLocation` and `velero-plugin-for-csi` for `VolumeSnapshotLocation` bound to `ceph-block-snapshot`.
+  3. Define scheduled daily platform backup (`Schedule`) targeting tenant namespaces (`data-postgres`, `data-kafka`, `openbao`, `visit-web`, `visit-processing`) with 30-day retention (`ttl: 720h`).
+  4. Configure pre/post execution backup hooks (`pre.hook.backup.velero.io/command`, `post.hook.backup.velero.io/command`) where filesystem freeze or DB flush is desirable.
+  5. Implement an automated verification drill in Ansible/Taskfile executing `velero backup create`, checking backup status, simulating a namespace recovery into a scratch namespace (`velero restore create --from-backup`), and verifying integrity.
+  6. Document operational procedures, backup inspection, and emergency disaster recovery restore workflows in `docs/velero-runbook.md`.
+- **Acceptance Criteria**:
+  - Velero server and node-agent pods are healthy and connected to Ceph RGW BSL (`Status: Available`).
+  - CSI volume snapshots are triggered and tracked by Velero during backup via `VolumeSnapshotClass/ceph-block-snapshot`.
+  - Non-destructive test restore of a stateful application namespace passes verification in `ansible/playbooks/verify.yml`.

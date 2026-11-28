@@ -65,4 +65,8 @@ task pipeline:verify
 
 ## Completed Milestones
 
-- **Platform Dashboard Expansion (`TASK-P4-05`)**: Added auto-discovered Grafana dashboards covering Rook-Ceph storage, CloudNativePG database clusters, Strimzi Kafka topics and consumer groups, and Cilium Gateway API edge traffic.
+- **Platform Dashboard Expansion (`TASK-P3-03`)**: Added auto-discovered Grafana dashboards covering Rook-Ceph storage, CloudNativePG database clusters, Strimzi Kafka topics and consumer groups, and Cilium Gateway API edge traffic.
+
+## Roadmap & Hardening Tasks
+
+- **Platform SRE Multi-Burn-Rate Alerting Rules (`TASK-P3-04`)**: Operationalize SRE principles by deploying declarative `PrometheusRule` custom resources in `monitoring`. Enforce multi-window multi-burn-rate alerting for Cilium Gateway API availability (SLO: 99.9%), Ceph storage degradation (`HEALTH_ERR`), PostgreSQL replication lag / failover, and Kafka consumer group lag spikes / DLQ growth.

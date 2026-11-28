@@ -178,6 +178,52 @@ kubectl -n data-postgres get pvc -o wide
 - If CephCluster is not ready, inspect operator and Ceph pod logs in `rook-ceph`.
 - If PVC stays pending, inspect CSI pods and StorageClass parameters.
 
+## CSI Volume Snapshots & Instant Rollback Anchors (`TASK-P4-01`)
+
+Rook-Ceph RBD supports instantaneous Copy-on-Write (CoW) snapshots via the Kubernetes CSI Snapshotting specification (`snapshot.storage.k8s.io/v1`).
+
+### Architectural Distinction
+- **Tier 1 S3 Backups (Barman / Raft)**: Application-consistent backups for disaster recovery and Point-in-Time Recovery (PITR).
+- **CSI VolumeSnapshots (`ceph-block-snapshot`)**: Storage-level block pointer freeze ($\sim 200\text{ ms}$). Ideal as a zero-cost safety net immediately before risky database migrations, Helm upgrades, or for spawning instant read-write clone staging environments without copying data over the network.
+
+### Snapshot & Clone Workflow
+1. **Take Snapshot of Live PVC**:
+   ```yaml
+   apiVersion: snapshot.storage.k8s.io/v1
+   kind: VolumeSnapshot
+   metadata:
+     name: postgres-pre-upgrade-snap
+     namespace: data-postgres
+   spec:
+     volumeSnapshotClassName: ceph-block-snapshot
+     source:
+       persistentVolumeClaimName: data-postgres-cluster-1
+   ```
+2. **Inspect Snapshot Readiness**:
+   ```bash
+   kubectl -n data-postgres get volumesnapshot postgres-pre-upgrade-snap
+   # Wait for READYTOUSE: true
+   ```
+3. **Provision Cloned PVC from Snapshot (`dataSource`)**:
+   ```yaml
+   apiVersion: v1
+   kind: PersistentVolumeClaim
+   metadata:
+     name: postgres-clone-pvc
+     namespace: data-postgres
+   spec:
+     storageClassName: ceph-block
+     dataSource:
+       name: postgres-pre-upgrade-snap
+       kind: VolumeSnapshot
+       apiGroup: snapshot.storage.k8s.io
+     accessModes: [ReadWriteOnce]
+     resources:
+       requests:
+         storage: 10Gi
+   ```
+
 ## Roadmap & Hardening Tasks
 
-- **OSD Failure Drills & RGW Retention (`TASK-P3-07`)**: Document and test worker disk replacement workflows, and configure object expiration lifecycle rules on the `loki` S3 bucket.
+- **OSD Failure Drills & RGW Retention (`TASK-P2-06`)**: Document and test worker disk replacement workflows, and configure object expiration lifecycle rules on the `loki` S3 bucket.
+- **Rook-Ceph CSI VolumeSnapshotClass & Snapshot Drill (`TASK-P4-01`)**: Establish the cluster-scoped `VolumeSnapshotClass` (`ceph-block-snapshot`) and automated verification drill for pre-upgrade rollback anchors and zero-copy clone restores.
