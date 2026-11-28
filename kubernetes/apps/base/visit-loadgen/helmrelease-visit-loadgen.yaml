@@ -22,7 +22,7 @@ spec:
       - name: ghcr-pull
     image:
       repository: ghcr.io/martin3398/visit-loadgen # {"$imagepolicy": "flux-system:visit-loadgen:name"}
-      tag: 20261128231721-82f9ae30 # {"$imagepolicy": "flux-system:visit-loadgen:tag"}
+      tag: 20261128232403-7641610d # {"$imagepolicy": "flux-system:visit-loadgen:tag"}
     config:
       mode: random
       fixedBand: below

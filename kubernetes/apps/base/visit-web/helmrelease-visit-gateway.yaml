@@ -29,4 +29,4 @@ spec:
         namespace: gateway
     image:
       repository: ghcr.io/martin3398/visit-gateway # {"$imagepolicy": "flux-system:visit-gateway:name"}
-      tag: 20261128231721-82f9ae30 # {"$imagepolicy": "flux-system:visit-gateway:tag"}
+      tag: 20261128232403-7641610d # {"$imagepolicy": "flux-system:visit-gateway:tag"}
