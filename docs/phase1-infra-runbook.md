@@ -46,7 +46,7 @@ This runbook describes the current OpenTofu-based infrastructure workflow for Ph
    - `cp infra/backend.hcl.example infra/backend.hcl`
 2. Update values:
     - `infra/terraform.tfvars`: `allowed_admin_cidrs`, optional instance sizes, optional ingress exposure settings
-    - `infra/backend.hcl`: real state bucket name and `key` path (default is `gitops-showcase/dev/infra.tfstate`)
+    - `infra/backend.hcl`: real state bucket name and `key` path (default is `k8s-gitops-platform-reference/dev/infra.tfstate`)
 3. Run OpenTofu:
    - `cd infra`
    - `tofu init -migrate-state -backend-config=backend.hcl` (first remote-state migration only)

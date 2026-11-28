@@ -43,7 +43,7 @@ Policy behavior summary:
    - Action mode: `validationFailureAction: Enforce`
    - Rule injects soft node affinity (`preferredDuringSchedulingIgnoredDuringExecution`) to prefer nodes without `storage=ceph`.
    - Target kinds: `Deployment`, `StatefulSet`, `DaemonSet`, `Job`, `CronJob`.
-   - Excludes system/platform namespaces and workloads with label `placement.gitops-showcase.io/allow-ceph-nodes: "true"`.
+   - Excludes system/platform namespaces and workloads with label `placement.k8s-gitops-platform-reference.io/allow-ceph-nodes: "true"`.
 
 ---
 

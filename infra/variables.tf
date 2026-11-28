@@ -7,7 +7,7 @@ variable "aws_region" {
 variable "project_name" {
   description = "Project name used in tags and resource naming"
   type        = string
-  default     = "gitops-showcase"
+  default     = "k8s-gitops-platform-reference"
 }
 
 variable "environment" {

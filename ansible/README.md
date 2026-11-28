@@ -74,13 +74,13 @@ python3 ansible/scripts/generate_inventory.py \
   --input ansible/inventories/dev/ansible_inventory.json \
   --output ansible/inventories/dev/hosts.yml \
   --region eu-central-1 \
-  --ssm-bucket gitops-showcase-tofu-state-<account-id>-eu-central-1
+  --ssm-bucket k8s-gitops-platform-reference-tofu-state-<account-id>-eu-central-1
 ```
 
 Alternative via environment variable:
 
 ```bash
-export ANSIBLE_SSM_BUCKET=gitops-showcase-tofu-state-<account-id>-eu-central-1
+export ANSIBLE_SSM_BUCKET=k8s-gitops-platform-reference-tofu-state-<account-id>-eu-central-1
 python3 ansible/scripts/generate_inventory.py \
   --input ansible/inventories/dev/ansible_inventory.json \
   --output ansible/inventories/dev/hosts.yml \

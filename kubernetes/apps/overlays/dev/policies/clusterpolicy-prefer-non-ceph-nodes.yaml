@@ -31,7 +31,7 @@ spec:
           - resources:
               selector:
                 matchLabels:
-                  placement.gitops-showcase.io/allow-ceph-nodes: "true"
+                  placement.k8s-gitops-platform-reference.io/allow-ceph-nodes: "true"
       mutate:
         patchStrategicMerge:
           spec:

@@ -1,6 +1,6 @@
-# GitOps Example
+# Kubernetes GitOps Platform Reference Architecture
 
-AWS-based Kubernetes GitOps lab with infra, bootstrap, workloads, and operational runbooks.
+AWS-based production-grade Kubernetes platform reference architecture with automated infrastructure, cluster lifecycle, platform services, and GitOps delivery.
 
 ## Included
 

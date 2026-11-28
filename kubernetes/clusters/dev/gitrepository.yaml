@@ -5,7 +5,7 @@ metadata:
   namespace: flux-system
 spec:
   interval: 1m
-  url: ssh://git@github.com/martin3398/gitops-example.git
+  url: ssh://git@github.com/martin3398/k8s-gitops-platform-reference.git
   ref:
     branch: main
   secretRef:

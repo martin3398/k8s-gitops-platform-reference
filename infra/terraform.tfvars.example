@@ -1,6 +1,6 @@
 aws_region = "eu-central-1"
 
-project_name = "gitops-showcase"
+project_name = "k8s-gitops-platform-reference"
 environment  = "dev"
 
 vpc_cidr             = "10.42.0.0/16"

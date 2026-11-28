@@ -1,4 +1,4 @@
-module gitops-showcase/apps/visit-demo/visit-gateway
+module github.com/martin3398/k8s-gitops-platform-reference/apps/visit-demo/visit-gateway
 
 go 1.23.0
 

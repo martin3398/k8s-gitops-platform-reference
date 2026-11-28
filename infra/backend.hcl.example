@@ -1,5 +1,5 @@
 bucket         = "REPLACE_WITH_YOUR_STATE_BUCKET"
-key            = "gitops-showcase/dev/infra.tfstate"
+key            = "k8s-gitops-platform-reference/dev/infra.tfstate"
 region         = "eu-central-1"
-dynamodb_table = "gitops-showcase-tofu-locks"
+dynamodb_table = "k8s-gitops-platform-reference-tofu-locks"
 encrypt        = true

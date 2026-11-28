@@ -67,7 +67,7 @@ Kyverno applies a soft scheduling preference for general workloads to avoid Ceph
 
 Opt out for a specific workload by setting label:
 
-- `placement.gitops-showcase.io/allow-ceph-nodes: "true"`
+- `placement.k8s-gitops-platform-reference.io/allow-ceph-nodes: "true"`
 
 Label storage workers:
 

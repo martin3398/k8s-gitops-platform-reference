@@ -19,7 +19,7 @@ This runbook covers the current scheduling and placement policy layer.
 The Ceph-aware placement policy excludes system and platform namespaces and can be bypassed per workload with:
 
 ```text
-placement.gitops-showcase.io/allow-ceph-nodes: "true"
+placement.k8s-gitops-platform-reference.io/allow-ceph-nodes: "true"
 ```
 
 ## Node Labeling
