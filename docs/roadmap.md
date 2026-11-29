@@ -50,6 +50,7 @@ Each future task is structured with explicit objectives, affected files, impleme
 
 - **Phase 4 (Business Continuity & Disaster Recovery)**:
   - Rook-Ceph CSI VolumeSnapshotClass & Snapshot Drill (`TASK-P4-01`): Reconciled `VolumeSnapshotClass/ceph-block-snapshot` (`rook-ceph.rbd.csi.ceph.com`, `deletionPolicy: Delete`, `velero.io/csi-volumesnapshot-class: "true"`) via Flux `infrastructure-data-ceph`, automated live PVC snapshot & zero-copy clone checksum verification in `ansible/scripts/ceph_snapshot_drill.sh`, `task ceph:snapshot_drill`, and `ansible/playbooks/verify.yml`.
+  - RKE2 etcd Automated Snapshots & Retention (`TASK-P4-02`): Configured hourly compressed etcd snapshots (`etcd-snapshot-schedule-cron: "0 * * * *"`, `etcd-snapshot-retention: 24`, `etcd-snapshot-compress: true`) across both `rke2_control_plane` and `cluster_join` Ansible roles, added rolling rollout playbook `ansible/playbooks/rke2-etcd-snapshots.yml` (`task ansible:etcd_snapshots`), and integrated live config + save/ls/delete verification into `ansible/playbooks/verify.yml`.
 
 ---
 
@@ -426,7 +427,7 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
 │ ID           │ Task Title                                  │ Priority       │
 ├──────────────┼─────────────────────────────────────────────┼────────────────┤
 │ TASK-P4-01   │ Rook-Ceph CSI VolumeSnapshotClass & Drill   │ COMPLETE (Done)│
-│ TASK-P4-02   │ RKE2 etcd Automated Snapshots & Retention   │ Medium         │
+│ TASK-P4-02   │ RKE2 etcd Automated Snapshots & Retention   │ COMPLETE (Done)│
 │ TASK-P4-03   │ Automated Backup & PITR Restore Drill       │ Medium         │
 │ TASK-P4-04   │ Velero Cluster DR & Volume Snapshots        │ Medium         │
 └──────────────┴─────────────────────────────────────────────┴────────────────┘
@@ -457,19 +458,28 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
 
 ---
 
-### `TASK-P4-02`: RKE2 etcd Automated Snapshots & Retention
+### `TASK-P4-02`: RKE2 etcd Automated Snapshots & Retention (Complete)
 
-- **Objective**: Configure automated scheduled etcd snapshots with retention policy directly in RKE2 server configuration.
+- **Objective**: Configure automated scheduled etcd snapshots with retention policy directly in RKE2 server configuration across all control-plane nodes.
 - **Affected Files**:
+  - `ansible/group_vars/all.yml`
   - `ansible/roles/rke2_control_plane/tasks/main.yml`
   - `ansible/roles/rke2_control_plane/defaults/main.yml`
+  - `ansible/roles/cluster_join/tasks/main.yml`
+  - `ansible/roles/cluster_join/defaults/main.yml`
+  - `ansible/playbooks/rke2-etcd-snapshots.yml` (new)
+  - `ansible/playbooks/verify.yml`
+  - `.taskfiles/ansible.yml`
+  - `.github/workflows/ansible-check.yml`
   - `docs/phase1-infra-runbook.md`
-- **Implementation Steps**:
-  1. Configure `etcd-snapshot-schedule-cron: "0 * * * *"` and `etcd-snapshot-retention: 24` in RKE2 server configuration template (optional `etcd-s3` target pointed to Ceph RGW).
-  2. Update Ansible control-plane role to apply the configuration.
+- **Implementation & Architecture Details**:
+  1. Configured `etcd-snapshot-schedule-cron: "0 * * * *"`, `etcd-snapshot-retention: 24`, and `etcd-snapshot-compress: true` in `/etc/rancher/rke2/config.yaml` across both `rke2_control_plane` (`control_plane[0]`) and `cluster_join` (`control_plane[1:]`) so all 3 control-plane nodes maintain local hourly compressed snapshots under `/var/lib/rancher/rke2/server/db/snapshots/` without introducing a bootstrap circular dependency on Ceph RGW.
+  2. Implemented rolling live-cluster rollout playbook `ansible/playbooks/rke2-etcd-snapshots.yml` (`serial: 1`) exposed via `task ansible:etcd_snapshots`, using non-blocking systemd restart (`systemctl restart --no-block rke2-server`) plus deterministic `systemctl is-active` / `list-jobs`, `/readyz`, and node `Ready` checks before advancing to the next control-plane node.
+  3. Added automated verification in `ansible/playbooks/verify.yml` validating RKE2 config settings and `rke2 etcd-snapshot ls` across all control-plane nodes plus a non-destructive on-demand `save` / `ls` / `delete` drill on `control_plane[0]`.
+  4. Documented rollout, operational CLI commands, and `--cluster-reset` recovery procedures in `docs/phase1-infra-runbook.md`.
 - **Acceptance Criteria**:
-  - RKE2 control plane automatically creates hourly snapshots and prunes snapshots beyond the retention window.
-  - `rke2 etcd-snapshot list` displays available local snapshots.
+  - RKE2 control plane automatically creates hourly compressed snapshots and prunes snapshots beyond the 24-snapshot retention window.
+  - `rke2 etcd-snapshot ls` and non-destructive save/delete verification pass in `ansible/playbooks/verify.yml`.
 
 ---
 

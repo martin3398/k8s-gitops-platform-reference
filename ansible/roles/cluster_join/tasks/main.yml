@@ -34,6 +34,9 @@
       disable:
         - rke2-metrics-server
         - rke2-kube-proxy
+      etcd-snapshot-schedule-cron: "{{ rke2_etcd_snapshot_schedule_cron }}"
+      etcd-snapshot-retention: {{ rke2_etcd_snapshot_retention }}
+      etcd-snapshot-compress: {{ rke2_etcd_snapshot_compress | bool | lower }}
   when: inventory_hostname in groups['control_plane']
 
 - name: Write RKE2 join configuration for worker nodes

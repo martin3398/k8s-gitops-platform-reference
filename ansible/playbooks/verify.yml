@@ -678,4 +678,45 @@
         executable: /bin/bash
       changed_when: false
 
+- name: Verify RKE2 etcd automated snapshot configuration and drill (TASK-P4-02)
+  hosts: control_plane
+  become: true
+  gather_facts: false
+  vars:
+    rke2_server_config_path: /etc/rancher/rke2/config.yaml
+    rke2_binary_path: /usr/local/bin/rke2
+  tasks:
+    - name: Verify etcd snapshot schedule and retention in RKE2 config
+      ansible.builtin.shell: |
+        set -euo pipefail
+        grep -Fq 'etcd-snapshot-schedule-cron: "{{ rke2_etcd_snapshot_schedule_cron | default("0 * * * *") }}"' "{{ rke2_server_config_path }}"
+        grep -Eq '^etcd-snapshot-retention:\s*{{ rke2_etcd_snapshot_retention | default(24) }}$' "{{ rke2_server_config_path }}"
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Verify rke2 etcd-snapshot ls succeeds on control-plane node
+      ansible.builtin.command: "{{ rke2_binary_path }} etcd-snapshot ls"
+      changed_when: false
+
+    - name: Execute non-destructive on-demand etcd snapshot save and delete drill
+      when: inventory_hostname == groups['control_plane'][0]
+      ansible.builtin.shell: |
+        set -euo pipefail
+        prefix="verify-p4-02"
+        "{{ rke2_binary_path }}" etcd-snapshot save --name "$prefix"
+        snap_names="$("{{ rke2_binary_path }}" etcd-snapshot ls | awk -v p="$prefix" '$1 ~ ("^" p) { print $1 }')"
+        if [ -z "$snap_names" ]; then
+          echo "ERROR: On-demand etcd snapshot with prefix $prefix was not found in rke2 etcd-snapshot ls" >&2
+          exit 1
+        fi
+        echo "Created and verified etcd snapshot(s):"
+        echo "$snap_names"
+        for snap in $snap_names; do
+          "{{ rke2_binary_path }}" etcd-snapshot delete "$snap"
+        done
+      args:
+        executable: /bin/bash
+      changed_when: false
+
 

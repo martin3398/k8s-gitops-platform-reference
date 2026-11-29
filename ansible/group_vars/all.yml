@@ -43,6 +43,10 @@ rke2_service_cidr: 10.96.0.0/12
 rke2_ingress_controller: none
 rke2_version: "v1.30.13+rke2r1"
 rke2_install_script_url: https://get.rke2.io
+rke2_binary_path: /usr/local/bin/rke2
+rke2_etcd_snapshot_schedule_cron: "0 * * * *"
+rke2_etcd_snapshot_retention: 24
+rke2_etcd_snapshot_compress: true
 
 # Session Manager prefers explicit shell for remote command execution.
 ansible_shell_type: sh

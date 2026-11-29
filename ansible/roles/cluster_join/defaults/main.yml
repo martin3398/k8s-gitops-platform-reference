@@ -11,3 +11,6 @@ rke2_api_server_sans:
   - "{{ kube_api_internal_endpoint | split(':') | first }}"
   - "{{ kube_api_public_endpoint | split(':') | first }}"
 rke2_gateway_worker_label: "node-role.kubernetes.io/worker=true"
+rke2_etcd_snapshot_schedule_cron: "0 * * * *"
+rke2_etcd_snapshot_retention: 24
+rke2_etcd_snapshot_compress: true

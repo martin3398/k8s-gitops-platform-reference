@@ -114,3 +114,45 @@ Preferred resolution is importing those existing rule IDs into state instead of 
 - [x] Remote state + locking implemented
 - [x] CI plan/apply/destroy flow implemented
 - [x] Handoff output (`ansible_inventory`) implemented
+
+---
+
+## RKE2 etcd Automated Snapshots & Recovery (`TASK-P4-02`)
+
+RKE2 control-plane nodes are configured via `/etc/rancher/rke2/config.yaml` (managed by `ansible/roles/rke2_control_plane/tasks/main.yml` and `ansible/roles/cluster_join/tasks/main.yml`) to create compressed hourly etcd snapshots locally on every control-plane node:
+
+- `etcd-snapshot-schedule-cron: "0 * * * *"` (hourly)
+- `etcd-snapshot-retention: 24` (retains last 24 hourly snapshots per node)
+- `etcd-snapshot-compress: true` (stored under `/var/lib/rancher/rke2/server/db/snapshots/`)
+
+### Roll Out Snapshot Config to an Existing Cluster
+
+To apply or update etcd snapshot settings on a running cluster with a rolling `serial: 1` `rke2-server` restart across all control-plane nodes, and then verify configuration plus a non-destructive snapshot save/ls/delete drill:
+
+```bash
+task ansible:etcd_snapshots
+task pipeline:verify
+```
+
+### Operational Commands (on a Control-Plane Node)
+
+```bash
+# List available local snapshots:
+/usr/local/bin/rke2 etcd-snapshot ls
+
+# Trigger an ad-hoc manual snapshot:
+/usr/local/bin/rke2 etcd-snapshot save --name pre-maintenance
+
+# Delete a specific snapshot:
+/usr/local/bin/rke2 etcd-snapshot delete <snapshot-filename>
+```
+
+### Emergency Cluster Restore Procedure
+
+1. Stop `rke2-server` on all 3 control-plane nodes (`systemctl stop rke2-server`).
+2. On the primary recovery control-plane node (`control_plane[0]`), restore from the chosen snapshot:
+   ```bash
+   rke2 server --cluster-reset --cluster-reset-restore-path=/var/lib/rancher/rke2/server/db/snapshots/<snapshot-filename>
+   ```
+3. Start `rke2-server` on the restored node (`systemctl start rke2-server`) and verify `/readyz` returns `ok`.
+4. On the remaining control-plane nodes (`control_plane[1:]`), move/remove stale `/var/lib/rancher/rke2/server/db/` state and start `rke2-server` so they rejoin the reset etcd cluster cleanly.

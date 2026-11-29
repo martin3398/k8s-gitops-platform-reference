@@ -16,3 +16,6 @@ rke2_cluster_cidr: 192.168.0.0/16
 rke2_service_cidr: 10.96.0.0/12
 rke2_ingress_controller: none
 rke2_kubeconfig_path: /etc/rancher/rke2/rke2.yaml
+rke2_etcd_snapshot_schedule_cron: "0 * * * *"
+rke2_etcd_snapshot_retention: 24
+rke2_etcd_snapshot_compress: true

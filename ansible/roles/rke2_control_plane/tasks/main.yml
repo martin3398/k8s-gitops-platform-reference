@@ -54,6 +54,9 @@
       disable:
         - rke2-metrics-server
         - rke2-kube-proxy
+      etcd-snapshot-schedule-cron: "{{ rke2_etcd_snapshot_schedule_cron }}"
+      etcd-snapshot-retention: {{ rke2_etcd_snapshot_retention }}
+      etcd-snapshot-compress: {{ rke2_etcd_snapshot_compress | bool | lower }}
 
 - name: Ensure RKE2 manifests directory exists
   ansible.builtin.file:
