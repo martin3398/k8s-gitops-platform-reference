@@ -1,0 +1,365 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: platform-sre-alerts
+  namespace: monitoring
+  labels:
+    release: monitoring-kube-prometheus-stack
+    app.kubernetes.io/part-of: observability
+spec:
+  groups:
+    - name: gateway.slo.recording
+      rules:
+        - record: gateway:http_requests_5xx:ratio_rate5m
+          expr: |
+            (
+              sum(rate(envoy_http_downstream_rq_xx{envoy_response_code_class="5"}[5m]))
+              or sum(rate(envoy_cluster_upstream_rq_xx{envoy_response_code_class="5"}[5m]))
+              or vector(0)
+            )
+            /
+            (
+              (
+                sum(rate(envoy_http_downstream_rq_total[5m]))
+                or sum(rate(envoy_cluster_upstream_rq_total[5m]))
+              ) > 0
+            )
+        - record: gateway:http_requests_5xx:ratio_rate30m
+          expr: |
+            (
+              sum(rate(envoy_http_downstream_rq_xx{envoy_response_code_class="5"}[30m]))
+              or sum(rate(envoy_cluster_upstream_rq_xx{envoy_response_code_class="5"}[30m]))
+              or vector(0)
+            )
+            /
+            (
+              (
+                sum(rate(envoy_http_downstream_rq_total[30m]))
+                or sum(rate(envoy_cluster_upstream_rq_total[30m]))
+              ) > 0
+            )
+        - record: gateway:http_requests_5xx:ratio_rate1h
+          expr: |
+            (
+              sum(rate(envoy_http_downstream_rq_xx{envoy_response_code_class="5"}[1h]))
+              or sum(rate(envoy_cluster_upstream_rq_xx{envoy_response_code_class="5"}[1h]))
+              or vector(0)
+            )
+            /
+            (
+              (
+                sum(rate(envoy_http_downstream_rq_total[1h]))
+                or sum(rate(envoy_cluster_upstream_rq_total[1h]))
+              ) > 0
+            )
+        - record: gateway:http_requests_5xx:ratio_rate6h
+          expr: |
+            (
+              sum(rate(envoy_http_downstream_rq_xx{envoy_response_code_class="5"}[6h]))
+              or sum(rate(envoy_cluster_upstream_rq_xx{envoy_response_code_class="5"}[6h]))
+              or vector(0)
+            )
+            /
+            (
+              (
+                sum(rate(envoy_http_downstream_rq_total[6h]))
+                or sum(rate(envoy_cluster_upstream_rq_total[6h]))
+              ) > 0
+            )
+
+    - name: gateway.slo.alerts
+      rules:
+        - alert: GatewayErrorBudgetBurnFast
+          expr: |
+            gateway:http_requests_5xx:ratio_rate1h > (14.4 * 0.001)
+            and
+            gateway:http_requests_5xx:ratio_rate5m > (14.4 * 0.001)
+          for: 2m
+          labels:
+            severity: critical
+            component: gateway
+            slo: "99.9%"
+          annotations:
+            summary: "Cilium Gateway API fast error budget burn (14.4x)"
+            description: "Gateway 5xx error ratio is {{ $value | humanizePercentage }} over 1h/5m windows, exhausting 2% of the 30-day 99.9% SLO error budget per hour."
+            dashboard_url: "http://grafana.gitops.local/d/gateway-api-overview"
+            runbook_url: "docs/observability-runbook.md#alerting--sre-burn-rate-runbook"
+
+        - alert: GatewayErrorBudgetBurnMedium
+          expr: |
+            gateway:http_requests_5xx:ratio_rate6h > (6 * 0.001)
+            and
+            gateway:http_requests_5xx:ratio_rate30m > (6 * 0.001)
+          for: 5m
+          labels:
+            severity: critical
+            component: gateway
+            slo: "99.9%"
+          annotations:
+            summary: "Cilium Gateway API sustained error budget burn (6x)"
+            description: "Gateway 5xx error ratio is {{ $value | humanizePercentage }} over 6h/30m windows, exhausting 5% of the 30-day 99.9% SLO error budget in 6 hours."
+            dashboard_url: "http://grafana.gitops.local/d/gateway-api-overview"
+            runbook_url: "docs/observability-runbook.md#alerting--sre-burn-rate-runbook"
+
+        - alert: GatewayErrorBudgetBurnSlow
+          expr: |
+            gateway:http_requests_5xx:ratio_rate6h > (3 * 0.001)
+            and
+            gateway:http_requests_5xx:ratio_rate30m > (3 * 0.001)
+          for: 15m
+          labels:
+            severity: warning
+            component: gateway
+            slo: "99.9%"
+          annotations:
+            summary: "Cilium Gateway API elevated error budget burn (3x)"
+            description: "Gateway 5xx error ratio is {{ $value | humanizePercentage }} over 6h/30m windows, exceeding 3x the 99.9% SLO burn rate."
+            dashboard_url: "http://grafana.gitops.local/d/gateway-api-overview"
+            runbook_url: "docs/observability-runbook.md#alerting--sre-burn-rate-runbook"
+
+        - alert: GatewayDown
+          expr: |
+            (
+              sum(kube_pod_status_ready{namespace=~"gateway|kube-system",pod=~"(?i).*cilium-envoy.*|.*dev-gateway.*",condition="true"})
+              or vector(0)
+            ) == 0
+          for: 2m
+          labels:
+            severity: critical
+            component: gateway
+          annotations:
+            summary: "Cilium Gateway / Envoy proxy has no Ready pods"
+            description: "No Ready Cilium Envoy or Gateway proxy pods were detected in gateway/kube-system for 2 minutes."
+            dashboard_url: "http://grafana.gitops.local/d/gateway-api-overview"
+            runbook_url: "docs/observability-runbook.md#alerting--sre-burn-rate-runbook"
+
+    - name: ceph.storage.alerts
+      rules:
+        - alert: CephClusterHealthError
+          expr: ceph_health_status == 2
+          for: 2m
+          labels:
+            severity: critical
+            component: ceph
+          annotations:
+            summary: "Rook-Ceph cluster in HEALTH_ERR"
+            description: "Ceph cluster health status is HEALTH_ERR (value {{ $value }}). Immediate storage investigation required."
+            dashboard_url: "http://grafana.gitops.local/d/ceph-cluster-overview"
+            runbook_url: "docs/ceph-runbook.md"
+
+        - alert: CephClusterHealthWarning
+          expr: ceph_health_status == 1
+          for: 15m
+          labels:
+            severity: warning
+            component: ceph
+          annotations:
+            summary: "Rook-Ceph cluster in HEALTH_WARN for 15m"
+            description: "Ceph cluster health status has remained HEALTH_WARN (value {{ $value }}) for over 15 minutes."
+            dashboard_url: "http://grafana.gitops.local/d/ceph-cluster-overview"
+            runbook_url: "docs/ceph-runbook.md"
+
+        - alert: CephOSDDown
+          expr: sum(ceph_osd_up) < count(ceph_osd_up)
+          for: 2m
+          labels:
+            severity: critical
+            component: ceph
+          annotations:
+            summary: "Rook-Ceph OSD down"
+            description: "Only {{ $value }} Ceph OSDs are up out of {{ with printf \"count(ceph_osd_up)\" | query }}{{ . | first | value }}{{ end }} registered OSDs."
+            dashboard_url: "http://grafana.gitops.local/d/ceph-cluster-overview"
+            runbook_url: "docs/ceph-runbook.md"
+
+        - alert: CephMonQuorumDegraded
+          expr: sum(ceph_mon_quorum_status) < count(ceph_mon_quorum_status)
+          for: 2m
+          labels:
+            severity: critical
+            component: ceph
+          annotations:
+            summary: "Rook-Ceph MON quorum degraded"
+            description: "Ceph monitor quorum count dropped to {{ $value }}."
+            dashboard_url: "http://grafana.gitops.local/d/ceph-cluster-overview"
+            runbook_url: "docs/ceph-runbook.md"
+
+        - alert: CephPGsDegradedOrUndersized
+          expr: (ceph_pg_degraded > 0) or (ceph_pg_undersized > 0)
+          for: 5m
+          labels:
+            severity: warning
+            component: ceph
+          annotations:
+            summary: "Rook-Ceph Placement Groups degraded or undersized"
+            description: "Ceph reports {{ $value }} degraded/undersized Placement Groups for over 5 minutes."
+            dashboard_url: "http://grafana.gitops.local/d/ceph-cluster-overview"
+            runbook_url: "docs/ceph-runbook.md"
+
+        - alert: CephClusterCapacityWarning
+          expr: (ceph_cluster_total_used_raw_bytes / ceph_cluster_total_bytes) * 100 > 80
+          for: 10m
+          labels:
+            severity: warning
+            component: ceph
+          annotations:
+            summary: "Rook-Ceph raw storage utilization above 80%"
+            description: "Ceph raw storage usage is {{ printf \"%.1f\" $value }}%."
+            dashboard_url: "http://grafana.gitops.local/d/ceph-cluster-overview"
+            runbook_url: "docs/ceph-runbook.md"
+
+        - alert: CephClusterCapacityCritical
+          expr: (ceph_cluster_total_used_raw_bytes / ceph_cluster_total_bytes) * 100 > 90
+          for: 5m
+          labels:
+            severity: critical
+            component: ceph
+          annotations:
+            summary: "Rook-Ceph raw storage utilization above 90%"
+            description: "Ceph raw storage usage is critically high at {{ printf \"%.1f\" $value }}%."
+            dashboard_url: "http://grafana.gitops.local/d/ceph-cluster-overview"
+            runbook_url: "docs/ceph-runbook.md"
+
+    - name: postgres.database.alerts
+      rules:
+        - alert: PostgresNoPrimary
+          expr: |
+            sum(cnpg_is_primary{cluster="postgres"}) != 1
+            or absent(cnpg_is_primary{cluster="postgres"})
+          for: 1m
+          labels:
+            severity: critical
+            component: postgres
+          annotations:
+            summary: "CloudNativePG cluster has no active primary"
+            description: "Expected exactly 1 primary instance for CloudNativePG cluster 'postgres', observed {{ $value }}."
+            dashboard_url: "http://grafana.gitops.local/d/postgres-cluster-overview"
+            runbook_url: "docs/postgres-runbook.md"
+
+        - alert: PostgresPrimaryFailover
+          expr: changes(cnpg_is_primary{cluster="postgres"}[10m]) > 0
+          labels:
+            severity: warning
+            component: postgres
+          annotations:
+            summary: "CloudNativePG primary failover detected"
+            description: "PostgreSQL instance {{ $labels.pod }} changed primary status within the last 10 minutes."
+            dashboard_url: "http://grafana.gitops.local/d/postgres-cluster-overview"
+            runbook_url: "docs/postgres-runbook.md"
+
+        - alert: PostgresStandbyDegraded
+          expr: count(cnpg_is_primary{cluster="postgres"} == 0) < 2
+          for: 5m
+          labels:
+            severity: warning
+            component: postgres
+          annotations:
+            summary: "CloudNativePG standby replica count below 2"
+            description: "CloudNativePG cluster 'postgres' has only {{ $value }} standby replica(s) reporting (expected 2)."
+            dashboard_url: "http://grafana.gitops.local/d/postgres-cluster-overview"
+            runbook_url: "docs/postgres-runbook.md"
+
+        - alert: PostgresReplicationLagWarning
+          expr: |
+            (
+              max(cnpg_pg_replication_lag{cluster="postgres"})
+              or max(cnpg_replication_lag{cluster="postgres"})
+            ) > 30
+          for: 5m
+          labels:
+            severity: warning
+            component: postgres
+          annotations:
+            summary: "CloudNativePG replication lag exceeds 30s"
+            description: "Maximum standby replication lag for cluster 'postgres' is {{ printf \"%.1f\" $value }}s."
+            dashboard_url: "http://grafana.gitops.local/d/postgres-cluster-overview"
+            runbook_url: "docs/postgres-runbook.md"
+
+        - alert: PostgresReplicationLagCritical
+          expr: |
+            (
+              max(cnpg_pg_replication_lag{cluster="postgres"})
+              or max(cnpg_replication_lag{cluster="postgres"})
+            ) > 60
+          for: 2m
+          labels:
+            severity: critical
+            component: postgres
+          annotations:
+            summary: "CloudNativePG replication lag exceeds 60s"
+            description: "Maximum standby replication lag for cluster 'postgres' is critically high at {{ printf \"%.1f\" $value }}s."
+            dashboard_url: "http://grafana.gitops.local/d/postgres-cluster-overview"
+            runbook_url: "docs/postgres-runbook.md"
+
+        - alert: PostgresWALArchivingFailing
+          expr: sum(rate(cnpg_pg_stat_archiver_failed_count{cluster="postgres"}[5m])) > 0
+          for: 5m
+          labels:
+            severity: critical
+            component: postgres
+          annotations:
+            summary: "CloudNativePG Barman WAL archiving failures"
+            description: "PostgreSQL WAL archiving to Ceph RGW S3 is failing (rate {{ $value }}/s)."
+            dashboard_url: "http://grafana.gitops.local/d/postgres-cluster-overview"
+            runbook_url: "docs/postgres-runbook.md"
+
+    - name: kafka.streaming.alerts
+      rules:
+        - alert: KafkaBrokersOffline
+          expr: kafka_brokers < 3
+          for: 2m
+          labels:
+            severity: critical
+            component: kafka
+          annotations:
+            summary: "Strimzi Kafka broker count below 3"
+            description: "Only {{ $value }} Kafka brokers are active (expected 3)."
+            dashboard_url: "http://grafana.gitops.local/d/kafka-cluster-overview"
+            runbook_url: "docs/kafka-runbook.md"
+
+        - alert: KafkaPartitionISRLow
+          expr: kafka_topic_partition_in_sync_replica{topic=~"visits.*"} < 2
+          for: 2m
+          labels:
+            severity: critical
+            component: kafka
+          annotations:
+            summary: "Kafka partition In-Sync Replicas below min.insync.replicas"
+            description: "Topic {{ $labels.topic }} partition {{ $labels.partition }} has only {{ $value }} ISR(s) (minimum required: 2)."
+            dashboard_url: "http://grafana.gitops.local/d/kafka-cluster-overview"
+            runbook_url: "docs/kafka-runbook.md"
+
+        - alert: KafkaConsumerGroupLagWarning
+          expr: sum(kafka_consumergroup_lag{topic="visits.requested",consumergroup="visit-processor-v1"}) > 1000
+          for: 5m
+          labels:
+            severity: warning
+            component: kafka
+          annotations:
+            summary: "Kafka consumer group lag spike (>1000)"
+            description: "Consumer group visit-processor-v1 on topic visits.requested has {{ $value }} lagging messages."
+            dashboard_url: "http://grafana.gitops.local/d/kafka-cluster-overview"
+            runbook_url: "docs/kafka-runbook.md"
+
+        - alert: KafkaConsumerGroupLagCritical
+          expr: sum(kafka_consumergroup_lag{topic="visits.requested",consumergroup="visit-processor-v1"}) > 5000
+          for: 5m
+          labels:
+            severity: critical
+            component: kafka
+          annotations:
+            summary: "Kafka consumer group lag critical (>5000)"
+            description: "Consumer group visit-processor-v1 on topic visits.requested has {{ $value }} lagging messages."
+            dashboard_url: "http://grafana.gitops.local/d/kafka-cluster-overview"
+            runbook_url: "docs/kafka-runbook.md"
+
+        - alert: KafkaDeadLetterQueueGrowth
+          expr: sum(increase(kafka_topic_partition_current_offset{topic="visits.dead-letter"}[15m])) > 0
+          for: 1m
+          labels:
+            severity: warning
+            component: kafka
+          annotations:
+            summary: "Kafka Dead Letter Queue (visits.dead-letter) receiving messages"
+            description: "{{ printf \"%.0f\" $value }} message(s) were written to visits.dead-letter in the last 15 minutes."
+            dashboard_url: "http://grafana.gitops.local/d/kafka-cluster-overview"
+            runbook_url: "docs/kafka-runbook.md"

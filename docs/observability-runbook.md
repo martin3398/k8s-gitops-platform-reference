@@ -18,6 +18,8 @@ This runbook covers the observability stack deployed by Flux.
   - `dashboards/postgres-overview.yaml`: CloudNativePG Cluster Performance & Replication Lag (UID: `postgres-cluster-overview`)
   - `dashboards/kafka-overview.yaml`: Strimzi Kafka Brokers, Topics & Consumer Group Lag (UID: `kafka-cluster-overview`)
   - `dashboards/gateway-overview.yaml`: Cilium Gateway API Traffic, Latency & HTTP Error Rates (UID: `gateway-api-overview`)
+- Alerting Rules (`monitoring` namespace, reconciled via Flux `infrastructure-observability-alerts` after `infrastructure-observability` CRDs):
+  - `kubernetes/infrastructure/base/observability/alerts/rules-platform.yaml`: `PrometheusRule/platform-sre-alerts` (discovered via `release: monitoring-kube-prometheus-stack`)
 
 ## Current Baseline
 
@@ -51,9 +53,33 @@ kubectl -n flux-system get kustomizations,helmreleases
 kubectl -n monitoring get pods
 kubectl -n monitoring get svc
 kubectl -n monitoring get configmaps -l grafana_dashboard=1
+kubectl -n monitoring get prometheusrules -l release=monitoring-kube-prometheus-stack
 task ingress:hosts_entries
 task pipeline:verify
 ```
+
+## Alerting & SRE Burn-Rate Runbook
+
+`PrometheusRule/platform-sre-alerts` in `monitoring` provides multi-window multi-burn-rate SLO alerts and infrastructure health alerts, each carrying `dashboard_url` and `runbook_url` annotations for one-click triage.
+
+### Cilium Gateway API Availability SLO (`99.9%` / 30d Error Budget = `0.001`)
+
+Recording rules (`gateway:http_requests_5xx:ratio_rate{5m,30m,1h,6h}`) track the 5xx error ratio across Envoy downstream/upstream metrics:
+
+| Alert | Burn Rate | Windows | `for` | Severity | Dashboard |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `GatewayErrorBudgetBurnFast` | 14.4x (`>1.44%`) | `1h` & `5m` | `2m` | `critical` | `gateway-api-overview` |
+| `GatewayErrorBudgetBurnMedium` | 6x (`>0.6%`) | `6h` & `30m` | `5m` | `critical` | `gateway-api-overview` |
+| `GatewayErrorBudgetBurnSlow` | 3x (`>0.3%`) | `6h` & `30m` | `15m` | `warning` | `gateway-api-overview` |
+| `GatewayDown` | Ready pods `== 0` | instant | `2m` | `critical` | `gateway-api-overview` |
+
+### Infrastructure Alert Groups & Triage
+
+| Group | Alerts | Primary Triage Steps |
+| :--- | :--- | :--- |
+| `ceph.storage.alerts` | `CephClusterHealthError`, `CephClusterHealthWarning`, `CephOSDDown`, `CephMonQuorumDegraded`, `CephPGsDegradedOrUndersized`, `CephClusterCapacityWarning` (>80%), `CephClusterCapacityCritical` (>90%) | Open `http://grafana.gitops.local/d/ceph-cluster-overview` and inspect `ceph status` / `ceph osd tree` via the Rook toolbox (see `docs/ceph-runbook.md`). |
+| `postgres.database.alerts` | `PostgresNoPrimary`, `PostgresPrimaryFailover`, `PostgresStandbyDegraded`, `PostgresReplicationLagWarning` (>30s), `PostgresReplicationLagCritical` (>60s), `PostgresWALArchivingFailing` | Open `http://grafana.gitops.local/d/postgres-cluster-overview`, run `kubectl -n data-postgres cnpg status postgres`, and verify Ceph RGW WAL upload connectivity (see `docs/postgres-runbook.md`). |
+| `kafka.streaming.alerts` | `KafkaBrokersOffline`, `KafkaPartitionISRLow`, `KafkaConsumerGroupLagWarning` (>1000), `KafkaConsumerGroupLagCritical` (>5000), `KafkaDeadLetterQueueGrowth` | Open `http://grafana.gitops.local/d/kafka-cluster-overview`, check `visit-processor` HPA/logs in `visit-processing`, and inspect `visits.dead-letter` forensic envelopes (see `docs/kafka-runbook.md`). |
 
 ## Troubleshooting
 
@@ -66,7 +92,4 @@ task pipeline:verify
 ## Completed Milestones
 
 - **Platform Dashboard Expansion (`TASK-P3-03`)**: Added auto-discovered Grafana dashboards covering Rook-Ceph storage, CloudNativePG database clusters, Strimzi Kafka topics and consumer groups, and Cilium Gateway API edge traffic.
-
-## Roadmap & Hardening Tasks
-
-- **Platform SRE Multi-Burn-Rate Alerting Rules (`TASK-P3-04`)**: Operationalize SRE principles by deploying declarative `PrometheusRule` custom resources in `monitoring`. Enforce multi-window multi-burn-rate alerting for Cilium Gateway API availability (SLO: 99.9%), Ceph storage degradation (`HEALTH_ERR`), PostgreSQL replication lag / failover, and Kafka consumer group lag spikes / DLQ growth.
+- **Platform SRE Multi-Burn-Rate Alerting Rules (`TASK-P3-04`)**: Deployed `PrometheusRule/platform-sre-alerts` via Flux `infrastructure-observability-alerts` (`dependsOn: [infrastructure-observability]`) with 99.9% Gateway API multi-window multi-burn-rate SLO alerts, Rook-Ceph/CloudNativePG/Strimzi Kafka alerts, Grafana dashboard triage links, and Prometheus `/api/v1/rules` verification in `ansible/playbooks/verify.yml`.

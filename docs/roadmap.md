@@ -12,7 +12,7 @@ Each future task is structured with explicit objectives, affected files, impleme
 │                            STATUS SUMMARY BY PHASE                               │
 ├──────────────────────────┬──────────────────────────┬────────────────────────────┤
 │ Phase 1: Foundation      │ Phase 2: Data & Events   │ Phase 3: Security & SRE    │
-│ Status: COMPLETE (Done)  │ Status: IN PROGRESS      │ Status: IN PROGRESS        │
+│ Status: COMPLETE (Done)  │ Status: IN PROGRESS      │ Status: COMPLETE (Done)    │
 ├──────────────────────────┴──────────────────────────┴────────────────────────────┤
 │ Phase 4: Business Continuity & Disaster Recovery (BC/DR)                         │
 │ Status: IN PROGRESS (Active Focus)                                               │
@@ -46,6 +46,7 @@ Each future task is structured with explicit objectives, affected files, impleme
   - Cilium East-West Network Policies (`TASK-P3-01`): 2-Tier Defense-in-Depth network policies combining global platform guardrails (`CiliumClusterwideNetworkPolicy`) for CoreDNS, kubelet health probes, and AWS IMDSv1 protection with service-owned least-privilege micro-segmentation (`CiliumNetworkPolicy`) for Postgres, Kafka mTLS, OpenBao API/Raft, and visit microservices.
   - Pod Security Standards & Kyverno Enforce Mode (`TASK-P3-02`): Three-tier Kubernetes Pod Security Standards admission (`restricted` on application namespaces, `baseline` on data platform/gateway namespaces, `privileged` with baseline warnings on storage/telemetry daemons), Kyverno policies switched to `validationFailureAction: Enforce`, and hardened non-root security contexts across all application microservices.
   - Grafana Platform Dashboards Coverage (`TASK-P3-03`): Expanded Grafana dashboard coverage with 4 auto-discovered ConfigMaps (`grafana_dashboard: "1"`) providing real-time visibility into Rook-Ceph storage & OSD health, CloudNativePG cluster performance & replication lag, Strimzi Kafka brokers, topics & consumer group lag, and Cilium Gateway API traffic, latency & HTTP error rates.
+  - Platform SRE Multi-Burn-Rate Alerting Rules (`TASK-P3-04`): Declarative `PrometheusRule/platform-sre-alerts` reconciled via Flux `infrastructure-observability-alerts` (`dependsOn: [infrastructure-observability]`) with 99.9% Cilium Gateway API multi-window multi-burn-rate SLO rules, critical alerts for Ceph, CloudNativePG, and Strimzi Kafka/DLQ, Grafana dashboard triage links, and automated Prometheus `/api/v1/rules` verification.
 
 ---
 
@@ -238,7 +239,7 @@ Each future task is structured with explicit objectives, affected files, impleme
 │ TASK-P3-01   │ Cilium Network Policies (East-West Isolation│ COMPLETE (Done)│
 │ TASK-P3-02   │ Pod Security Standards & Kyverno Enforce    │ COMPLETE (Done)│
 │ TASK-P3-03   │ Grafana Platform Dashboards Coverage        │ COMPLETE (Done)│
-│ TASK-P3-04   │ Platform SRE Multi-Burn-Rate Alerting Rules │ Medium         │
+│ TASK-P3-04   │ Platform SRE Multi-Burn-Rate Alerting Rules │ COMPLETE (Done)│
 └──────────────┴─────────────────────────────────────────────┴────────────────┘
 ```
 
@@ -354,21 +355,22 @@ Each future task is structured with explicit objectives, affected files, impleme
 
 ---
 
-### `TASK-P3-04`: Platform SRE Multi-Burn-Rate Alerting Rules (PrometheusRule)
+### `TASK-P3-04`: Platform SRE Multi-Burn-Rate Alerting Rules (`PrometheusRule`) (Complete)
 
 - **Objective**: Operationalize SRE principles by deploying declarative `PrometheusRule` alerting resources with multi-window multi-burn-rate logic for core platform capabilities (Gateway API, Ceph storage, Postgres, Kafka).
 - **Affected Files**:
   - `kubernetes/infrastructure/base/observability/alerts/rules-platform.yaml` (new)
   - `kubernetes/infrastructure/base/observability/alerts/kustomization.yaml` (new)
-  - `kubernetes/infrastructure/base/observability/kustomization.yaml`
+  - `kubernetes/clusters/dev/kustomization-infrastructure-observability-alerts.yaml` (new)
+  - `kubernetes/clusters/dev/kustomization.yaml`
   - `ansible/playbooks/verify.yml`
   - `docs/observability-runbook.md`
-- **Implementation Steps**:
-  1. Define `PrometheusRule` custom resources auto-discovered by the Prometheus Operator in `monitoring`.
-  2. Implement SRE multi-window burn rate alerts for Cilium Gateway API (SLO: 99.9% 5xx availability).
-  3. Implement critical infrastructure alerts: Ceph `HEALTH_ERR` / degraded PGs, CloudNativePG high replication lag (>60s) / primary failover, and Kafka consumer group lag spikes (`visits.requested` / DLQ growth).
-  4. Integrate alert rule syntax validation into `ansible/playbooks/verify.yml`.
-  5. Document alert triage runbooks in `docs/observability-runbook.md`.
+- **Implementation & Architecture Details**:
+  1. **Staged Flux Reconciliation (`dependsOn`)**: Reconciled via dedicated Flux `Kustomization` `infrastructure-observability-alerts` (`dependsOn: [infrastructure-observability]`) so `monitoring.coreos.com/v1` CRDs installed by `kube-prometheus-stack` exist before server-side dry-run on clean cluster bootstraps.
+  2. **Prometheus Operator Discovery**: `PrometheusRule/platform-sre-alerts` in `monitoring` carries `release: monitoring-kube-prometheus-stack` to match `kube-prometheus-stack` default `ruleSelector`.
+  3. **Gateway 99.9% SLO Burn-Rate Alerts**: Recording rules (`gateway:http_requests_5xx:ratio_rate{5m,30m,1h,6h}`) and multi-window burn-rate alerts (`14.4x` over `1h`/`5m`, `6x` over `6h`/`30m`, `3x` over `6h`/`30m`) plus `GatewayDown` proxy readiness check.
+  4. **Infrastructure Alerts**: Critical/warning alerts for Rook-Ceph (`HEALTH_ERR`/`HEALTH_WARN`, OSD down, MON quorum, degraded/undersized PGs, capacity >80%/90%), CloudNativePG (`PostgresNoPrimary`, `PostgresPrimaryFailover`, `PostgresStandbyDegraded`, replication lag >30s/60s, Barman WAL archive failures), and Strimzi Kafka (`KafkaBrokersOffline`, `KafkaPartitionISRLow`, consumer lag >1000/5000, `visits.dead-letter` DLQ growth).
+  5. **Automated Verification & Triage**: All alerts include `dashboard_url` (`http://grafana.gitops.local/d/<uid>`) and `runbook_url` annotations; `ansible/playbooks/verify.yml` validates Flux reconciliation, `PrometheusRule` discovery label, and Prometheus `/api/v1/rules` health across all 5 rule groups.
 - **Acceptance Criteria**:
   - Prometheus discovers and validates all alerting rules without syntax errors.
   - Alert rules correctly link to Grafana dashboard URLs for one-click operator triage.

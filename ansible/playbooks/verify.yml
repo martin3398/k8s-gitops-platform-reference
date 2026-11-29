@@ -13,6 +13,7 @@
       - infrastructure-data-ceph
       - infrastructure-gateway
       - infrastructure-observability
+      - infrastructure-observability-alerts
       - infrastructure-security
       - infrastructure-data-postgres
       - infrastructure-data-kafka
@@ -126,6 +127,15 @@
         for cm in "${expected_dashboards[@]}"; do
           test "$("${kubectl[@]}" -n monitoring get configmap "$cm" -o jsonpath='{.metadata.labels.grafana_dashboard}')" = "1"
         done
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Verify platform SRE PrometheusRule exists with discovery label
+      ansible.builtin.shell: |
+        set -euo pipefail
+        kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
+        test "$("${kubectl[@]}" -n monitoring get prometheusrule platform-sre-alerts -o jsonpath='{.metadata.labels.release}')" = "monitoring-kube-prometheus-stack"
       args:
         executable: /bin/bash
       changed_when: false
@@ -447,6 +457,26 @@
         curl_ok grafana.gitops.local "http://${worker_ip}:${listener_port}/"
         curl_ok prometheus.gitops.local "http://${worker_ip}:${listener_port}/"
         curl_ok bao.gitops.local "http://${worker_ip}:${listener_port}/"
+
+        expected_rule_groups='["gateway.slo.recording","gateway.slo.alerts","ceph.storage.alerts","postgres.database.alerts","kafka.streaming.alerts"]'
+        rules_loaded=0
+        for _ in $(seq 1 30); do
+          curl_ok prometheus.gitops.local "http://${worker_ip}:${listener_port}/api/v1/rules" /tmp/prometheus-rules.json
+          if jq -e --argjson expected "$expected_rule_groups" '
+            .status == "success"
+            and ([.data.groups[].name] as $loaded | ($expected - $loaded | length) == 0)
+            and ([.data.groups[] | select(.name as $n | $expected | index($n)) | .rules[] | select(.health != "ok" or ((.lastError // "") != ""))] | length == 0)
+          ' /tmp/prometheus-rules.json >/dev/null; then
+            rules_loaded=1
+            break
+          fi
+          sleep 2
+        done
+        if [ "$rules_loaded" -ne 1 ]; then
+          echo "Prometheus failed to load expected platform SRE rule groups cleanly" >&2
+          jq '.data.groups[] | {name, file, rules: [.rules[] | {name, health, lastError}]}' /tmp/prometheus-rules.json >&2 || true
+          exit 1
+        fi
 
         if [ -n "$public_endpoint" ]; then
           curl_ok gitops.local "http://${public_endpoint}/api/v1/visits/count" /tmp/visit-gateway-public.json
