@@ -1,0 +1,271 @@
+---
+- name: Run non-destructive PostgreSQL backup and PITR restore verification drill (TASK-P4-03)
+  hosts: control_plane[0]
+  become: true
+  gather_facts: false
+  vars:
+    kubeconfig: /etc/rancher/rke2/rke2.yaml
+    rke2_kubectl_path: /var/lib/rancher/rke2/bin/kubectl
+    postgres_namespace: data-postgres
+    live_cluster_name: postgres
+    restore_cluster_name: postgres-restored
+    restore_manifest_template: "{{ playbook_dir }}/../../kubernetes/infrastructure/base/data-postgres/cluster-restore-test.yaml"
+    restore_manifest_remote: /tmp/postgres-restore-drill.yaml
+    restore_wait_timeout: 15m
+
+  tasks:
+    - name: Verify live PostgreSQL cluster is Ready
+      ansible.builtin.command: >-
+        {{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }} -n {{ postgres_namespace }}
+        wait clusters.postgresql.cnpg.io/{{ live_cluster_name }}
+        --for=condition=Ready --timeout=5m
+      changed_when: false
+
+    - name: Discover live PostgreSQL primary pod
+      ansible.builtin.command: >-
+        {{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }} -n {{ postgres_namespace }}
+        get clusters.postgresql.cnpg.io/{{ live_cluster_name }}
+        -o jsonpath={.status.currentPrimary}
+      register: pg_primary_cmd
+      changed_when: false
+
+    - name: Assert live PostgreSQL primary pod was discovered
+      ansible.builtin.assert:
+        that:
+          - pg_primary_cmd.stdout | trim | length > 0
+        fail_msg: "Could not determine currentPrimary for cluster/{{ live_cluster_name }}."
+
+    - name: Set live PostgreSQL primary pod fact
+      ansible.builtin.set_fact:
+        pg_primary_pod: "{{ pg_primary_cmd.stdout | trim }}"
+
+    - name: Inspect latest completed CloudNativePG Backup and Ceph RGW S3 bucket stats
+      ansible.builtin.shell: |
+        set -euo pipefail
+        kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
+
+        backups_json="$("${kubectl[@]}" -n {{ postgres_namespace }} get backups.postgresql.cnpg.io -o json)"
+        latest_json="$(echo "$backups_json" | jq -c '
+          [ .items[] | select(.status.phase == "completed") ]
+          | sort_by(.status.stoppedAt)
+          | last // empty
+        ')"
+
+        if [ -z "$latest_json" ]; then
+          echo "ERROR: No completed CloudNativePG Backup found in namespace {{ postgres_namespace }}." >&2
+          echo "Wait for ScheduledBackup/postgres-daily-backup or trigger an on-demand Backup first." >&2
+          exit 1
+        fi
+
+        backup_name="$(echo "$latest_json" | jq -r '.metadata.name')"
+        backup_id="$(echo "$latest_json" | jq -r '.status.backupId // "unknown"')"
+        stopped_at="$(echo "$latest_json" | jq -r '.status.stoppedAt')"
+        stopped_epoch="$(date -u -d "$stopped_at" +%s)"
+        now_epoch="$(date -u +%s)"
+        age_seconds=$(( now_epoch - stopped_epoch ))
+
+        # Verify Ceph RGW postgres-backups bucket is populated
+        rgw_stats="$("${kubectl[@]}" -n rook-ceph exec deploy/rook-ceph-tools -- \
+          radosgw-admin --rgw-zone=ceph-objectstore bucket stats --bucket=postgres-backups)"
+        num_objects="$(echo "$rgw_stats" | jq -r '.usage["rgw.main"].num_objects // 0')"
+        if [ "$num_objects" -le 0 ]; then
+          echo "ERROR: Ceph RGW bucket postgres-backups reports 0 objects!" >&2
+          exit 1
+        fi
+
+        jq -nc \
+          --arg backup_name "$backup_name" \
+          --arg backup_id "$backup_id" \
+          --arg stopped_at "$stopped_at" \
+          --argjson age_seconds "$age_seconds" \
+          --argjson num_objects "$num_objects" \
+          '{
+            backup_name: $backup_name,
+            backup_id: $backup_id,
+            stopped_at: $stopped_at,
+            age_seconds: $age_seconds,
+            rgw_num_objects: $num_objects
+          }'
+      args:
+        executable: /bin/bash
+      register: backup_metadata_cmd
+      changed_when: false
+
+    - name: Parse backup metadata facts
+      ansible.builtin.set_fact:
+        latest_backup: "{{ backup_metadata_cmd.stdout | from_json }}"
+
+    - name: Record PITR target time and switch WAL on live primary
+      ansible.builtin.shell: |
+        set -euo pipefail
+        kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
+
+        target_time="$("${kubectl[@]}" -n {{ postgres_namespace }} exec -c postgres {{ pg_primary_pod }} -- \
+          psql -U postgres -d app -tAc "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US+00');")"
+
+        # Commit an empty XID transaction strictly after target_time so PostgreSQL sees a
+        # WAL commit timestamp >= target_time inside pre_switch_wal before switching WAL.
+        pre_switch_wal="$("${kubectl[@]}" -n {{ postgres_namespace }} exec -c postgres {{ pg_primary_pod }} -- \
+          psql -U postgres -d app -tAc "SELECT pg_sleep(0.2);" -c "SELECT txid_current();" -c "SELECT pg_walfile_name(pg_current_wal_lsn());" | tail -n 1)"
+
+        "${kubectl[@]}" -n {{ postgres_namespace }} exec -c postgres {{ pg_primary_pod }} -- \
+          psql -U postgres -d app -tAc "SELECT pg_switch_wal();" >/dev/null
+
+        live_total="$("${kubectl[@]}" -n {{ postgres_namespace }} exec -c postgres {{ pg_primary_pod }} -- \
+          psql -U postgres -d app -tAc "SELECT count(*) FROM visits;")"
+
+        jq -nc \
+          --arg pre_switch_wal "$pre_switch_wal" \
+          --arg target_time "$target_time" \
+          --argjson live_total "$live_total" \
+          '{
+            pre_switch_wal: $pre_switch_wal,
+            target_time: $target_time,
+            live_total: $live_total
+          }'
+      args:
+        executable: /bin/bash
+      register: pitr_target_cmd
+      changed_when: false
+
+    - name: Parse PITR target facts
+      ansible.builtin.set_fact:
+        pitr_target: "{{ pitr_target_cmd.stdout | from_json }}"
+
+    - name: Wait for switched WAL segment to be archived to Ceph RGW
+      ansible.builtin.shell: |
+        set -euo pipefail
+        last_wal="$({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }} -n {{ postgres_namespace }} \
+          exec -c postgres {{ pg_primary_pod }} -- \
+          psql -U postgres -d app -tAc "SELECT COALESCE(last_archived_wal, '') FROM pg_stat_archiver;")"
+        test -n "$last_wal"
+        [[ "$last_wal" > "{{ pitr_target.pre_switch_wal }}" || "$last_wal" == "{{ pitr_target.pre_switch_wal }}" ]]
+      args:
+        executable: /bin/bash
+      register: wal_archive_wait
+      changed_when: false
+      retries: 30
+      delay: 2
+      until: wal_archive_wait.rc == 0
+
+    - name: Execute PITR restore and consistency verification with guaranteed cleanup
+      block:
+        - name: Render transient PITR restore manifest
+          ansible.builtin.copy:
+            content: "{{ lookup('file', restore_manifest_template) | replace('__TARGET_TIME__', pitr_target.target_time) }}"
+            dest: "{{ restore_manifest_remote }}"
+            mode: "0600"
+
+        - name: Ensure no stale restore cluster exists before drill
+          ansible.builtin.command: >-
+            {{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }}
+            delete -f {{ restore_manifest_remote }} --ignore-not-found=true --wait=true
+          changed_when: false
+
+        - name: Record restore drill start epoch
+          ansible.builtin.command: date -u +%s
+          register: drill_start_epoch_cmd
+          changed_when: false
+
+        - name: Deploy transient PITR restore cluster ({{ restore_cluster_name }})
+          ansible.builtin.command: >-
+            {{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }}
+            apply -f {{ restore_manifest_remote }}
+          changed_when: true
+
+        - name: Wait for {{ restore_cluster_name }} cluster readiness
+          ansible.builtin.command: >-
+            {{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }} -n {{ postgres_namespace }}
+            wait clusters.postgresql.cnpg.io/{{ restore_cluster_name }}
+            --for=condition=Ready --timeout={{ restore_wait_timeout }}
+          changed_when: false
+
+        - name: Record restore drill completion epoch
+          ansible.builtin.command: date -u +%s
+          register: drill_end_epoch_cmd
+          changed_when: false
+
+        - name: Assert visits table consistency between restored and live clusters
+          ansible.builtin.shell: |
+            set -euo pipefail
+            kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
+
+            restored_pod="$("${kubectl[@]}" -n {{ postgres_namespace }} get clusters.postgresql.cnpg.io/{{ restore_cluster_name }} \
+              -o jsonpath='{.status.currentPrimary}')"
+            test -n "$restored_pod"
+
+            restored_row="$("${kubectl[@]}" -n {{ postgres_namespace }} exec -c postgres "$restored_pod" -- \
+              psql -U postgres -d app -tAc "SELECT count(*) || '|' || COALESCE(max(id), 0) FROM visits;")"
+            restored_count="${restored_row%%|*}"
+            restored_max_id="${restored_row#*|}"
+
+            live_count_at_id="$("${kubectl[@]}" -n {{ postgres_namespace }} exec -c postgres {{ pg_primary_pod }} -- \
+              psql -U postgres -d app -tAc "SELECT count(*) FROM visits WHERE id <= ${restored_max_id};")"
+
+            if [ "$restored_count" -ne "$live_count_at_id" ]; then
+              echo "ERROR: Consistency mismatch! restored_count=$restored_count, live_count_up_to_id($restored_max_id)=$live_count_at_id" >&2
+              exit 1
+            fi
+
+            if [ "{{ pitr_target.live_total }}" -gt 0 ] && [ "$restored_count" -le 0 ]; then
+              echo "ERROR: Live visits table has {{ pitr_target.live_total }} rows, but restored cluster has 0 rows!" >&2
+              exit 1
+            fi
+
+            jq -nc \
+              --arg restored_pod "$restored_pod" \
+              --argjson restored_count "$restored_count" \
+              --argjson restored_max_id "$restored_max_id" \
+              --argjson live_count_at_id "$live_count_at_id" \
+              '{
+                restored_pod: $restored_pod,
+                restored_count: $restored_count,
+                restored_max_id: $restored_max_id,
+                live_count_at_id: $live_count_at_id
+              }'
+          args:
+            executable: /bin/bash
+          register: consistency_cmd
+          changed_when: false
+
+        - name: Parse consistency verification results
+          ansible.builtin.set_fact:
+            drill_result: "{{ consistency_cmd.stdout | from_json }}"
+            recovery_seconds: "{{ (drill_end_epoch_cmd.stdout | int) - (drill_start_epoch_cmd.stdout | int) }}"
+
+        - name: Log PITR restore drill summary
+          ansible.builtin.debug:
+            msg:
+              - "Backup Name: {{ latest_backup.backup_name }} (ID: {{ latest_backup.backup_id }})"
+              - "Backup Stopped At: {{ latest_backup.stopped_at }} (Age: {{ latest_backup.age_seconds }}s)"
+              - "Ceph RGW Bucket Objects (postgres-backups): {{ latest_backup.rgw_num_objects }}"
+              - "PITR Target Time: {{ pitr_target.target_time }}"
+              - "Recovery Time: {{ recovery_seconds }}s"
+              - "Consistency Verified: restored={{ drill_result.restored_count }} rows (max id={{ drill_result.restored_max_id }}), live(id<={{ drill_result.restored_max_id }})={{ drill_result.live_count_at_id }}, live_total={{ pitr_target.live_total }}"
+
+      always:
+        - name: Tear down transient PITR restore cluster and network policy
+          ansible.builtin.shell: |
+            set -euo pipefail
+            if [ -f "{{ restore_manifest_remote }}" ]; then
+              {{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }} \
+                delete -f "{{ restore_manifest_remote }}" --ignore-not-found=true --wait=true
+            fi
+          args:
+            executable: /bin/bash
+          changed_when: true
+
+        - name: Wait for restored pods and PVCs to be deleted
+          ansible.builtin.shell: |
+            set -euo pipefail
+            kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
+            "${kubectl[@]}" -n {{ postgres_namespace }} wait pod -l cnpg.io/cluster={{ restore_cluster_name }} --for=delete --timeout=3m || true
+            "${kubectl[@]}" -n {{ postgres_namespace }} wait pvc -l cnpg.io/cluster={{ restore_cluster_name }} --for=delete --timeout=3m || true
+          args:
+            executable: /bin/bash
+          changed_when: false
+
+        - name: Remove temporary restore manifest from control plane
+          ansible.builtin.file:
+            path: "{{ restore_manifest_remote }}"
+            state: absent

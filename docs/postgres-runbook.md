@@ -133,17 +133,37 @@ kubectl apply -f cluster-restore.yaml
 kubectl -n data-postgres wait cluster/postgres-restored --for=condition=Ready --timeout=15m
 ```
 
+### 3. Automated PITR Restore Verification Drill (`TASK-P4-03`)
+
+To run the automated non-destructive PITR drill end-to-end (without risking WAL pollution or leaving test PVCs behind):
+
+```bash
+# Inspect live Cluster, ScheduledBackup, and completed Backup resources:
+task postgres:backups
+
+# Execute the automated PITR restore & consistency verification drill:
+task postgres:restore_drill
+```
+
+What `ansible/playbooks/restore-drill.yml` performs:
+1. Verifies `cluster/postgres` is `Ready`, inspects the latest completed `Backup` CRD + `s3://postgres-backups/` Ceph RGW object stats, and logs backup age.
+2. Captures the UTC PITR `targetTime` from the live primary, commits an empty `txid_current()` XID marker strictly after `targetTime`, and triggers `SELECT pg_switch_wal();`, waiting until `pg_stat_archiver.last_archived_wal` confirms the segment is archived in Ceph RGW.
+3. Renders `kubernetes/infrastructure/base/data-postgres/cluster-restore-test.yaml` (single-instance `postgres-restored` without `spec.backup`, paired with transient `CiliumNetworkPolicy/postgres-restore-isolation`), waits for `Ready`, and logs recovery duration.
+4. Queries `SELECT count(*), COALESCE(max(id), 0) FROM visits` on `postgres-restored` and asserts an exact match against `SELECT count(*) FROM visits WHERE id <= <max_id>` on the live primary (safe under concurrent `visit-loadgen` inserts).
+5. Always tears down `postgres-restored`, its PVCs, and `postgres-restore-isolation` in the cleanup block.
+
 ## Troubleshooting
 
-- If WAL archiving reports failures, verify the RGW endpoint (`http://rook-ceph-rgw-loki.rook-ceph.svc:80`) is reachable and Secret `postgres-backups` exists (`kubectl -n data-postgres get secret postgres-backups`).
-- If `ObjectBucketClaim` stays pending, verify the `ceph-bucket` StorageClass is installed and CephObjectStore `loki` is healthy in `rook-ceph`.
+- If WAL archiving reports failures, verify the RGW endpoint (`http://rook-ceph-rgw-ceph-objectstore.rook-ceph.svc:80`) is reachable and Secret `postgres-backups` exists (`kubectl -n data-postgres get secret postgres-backups`).
+- If `ObjectBucketClaim` stays pending, verify the `ceph-bucket` StorageClass is installed and `CephObjectStore/ceph-objectstore` is healthy in `rook-ceph`.
 - If the application secret is missing, verify OpenBao and the External Secrets `ClusterSecretStore` are Ready.
 
 - If PVCs stay pending, verify `ceph-block` is the active StorageClass and Ceph is healthy.
 
 ## Roadmap & Next Hardening Steps
 
-- **S3 / RGW WAL Archiving (`TASK-P3-01`)**: Implemented (Continuous WAL archiving and daily scheduled base backups to Ceph RGW).
-- **Dynamic Database Credentials (`TASK-P3-04`)**: Integrate with OpenBao PostgreSQL secrets engine to replace static `app-user` credentials with rotating short-lived roles.
-- **Network Isolation (`TASK-P4-02`)**: Complete. Enforced via `postgres-isolation` (`CiliumNetworkPolicy`) restricting port 5432 ingress strictly to `visit-gateway`, `visit-processor`, and peer streaming replication; port 8000 to CNPG operator; egress strictly to peer replicas and Ceph RGW (`rook-ceph:80`) for Barman backups.
+- **S3 / RGW WAL Archiving (`TASK-P2-01`)**: Implemented (Continuous WAL archiving and daily scheduled base backups to Ceph RGW).
+- **Dynamic Database Credentials (`TASK-P2-03`)**: Implemented (OpenBao PostgreSQL secrets engine with `VaultDynamicSecret` rotation for `visit-gateway` and `visit-processor`).
+- **Network Isolation (`TASK-P3-01`)**: Implemented. Enforced via `postgres-isolation` (`CiliumNetworkPolicy`) restricting port 5432 ingress strictly to `visit-gateway`, `visit-processor`, and peer streaming replication; port 8000 to CNPG operator; egress strictly to peer replicas and Ceph RGW (`rook-ceph:80`) for Barman backups.
+- **Automated PITR Restore Drill (`TASK-P4-03`)**: Implemented via `ansible/playbooks/restore-drill.yml`, `kubernetes/infrastructure/base/data-postgres/cluster-restore-test.yaml`, and `task postgres:restore_drill`.
 

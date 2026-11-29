@@ -51,6 +51,7 @@ Each future task is structured with explicit objectives, affected files, impleme
 - **Phase 4 (Business Continuity & Disaster Recovery)**:
   - Rook-Ceph CSI VolumeSnapshotClass & Snapshot Drill (`TASK-P4-01`): Reconciled `VolumeSnapshotClass/ceph-block-snapshot` (`rook-ceph.rbd.csi.ceph.com`, `deletionPolicy: Delete`, `velero.io/csi-volumesnapshot-class: "true"`) via Flux `infrastructure-data-ceph`, automated live PVC snapshot & zero-copy clone checksum verification in `ansible/scripts/ceph_snapshot_drill.sh`, `task ceph:snapshot_drill`, and `ansible/playbooks/verify.yml`.
   - RKE2 etcd Automated Snapshots & Retention (`TASK-P4-02`): Configured hourly compressed etcd snapshots (`etcd-snapshot-schedule-cron: "0 * * * *"`, `etcd-snapshot-retention: 24`, `etcd-snapshot-compress: true`) across both `rke2_control_plane` and `cluster_join` Ansible roles, added rolling rollout playbook `ansible/playbooks/rke2-etcd-snapshots.yml` (`task ansible:etcd_snapshots`), and integrated live config + save/ls/delete verification into `ansible/playbooks/verify.yml`.
+  - Automated Postgres Backup & PITR Restore Drill (`TASK-P4-03`): Implemented non-destructive Point-In-Time Recovery drill (`ansible/playbooks/restore-drill.yml`, `kubernetes/infrastructure/base/data-postgres/cluster-restore-test.yaml`, `task postgres:restore_drill`) against Ceph RGW `s3://postgres-backups/` with WAL switch/archival verification, transient `CiliumNetworkPolicy` isolation, append-only `visits` row consistency assertions, and guaranteed teardown.
 
 ---
 
@@ -428,7 +429,7 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
 ├──────────────┼─────────────────────────────────────────────┼────────────────┤
 │ TASK-P4-01   │ Rook-Ceph CSI VolumeSnapshotClass & Drill   │ COMPLETE (Done)│
 │ TASK-P4-02   │ RKE2 etcd Automated Snapshots & Retention   │ COMPLETE (Done)│
-│ TASK-P4-03   │ Automated Backup & PITR Restore Drill       │ Medium         │
+│ TASK-P4-03   │ Automated Backup & PITR Restore Drill       │ COMPLETE (Done)│
 │ TASK-P4-04   │ Velero Cluster DR & Volume Snapshots        │ Medium         │
 └──────────────┴─────────────────────────────────────────────┴────────────────┘
 ```
@@ -483,21 +484,26 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
 
 ---
 
-### `TASK-P4-03`: Automated Backup & PITR Restore Verification Drill
+### `TASK-P4-03`: Automated Backup & PITR Restore Verification Drill (Complete)
 
 - **Objective**: Automate disaster recovery validation by providing a non-destructive restore drill that tests Point-In-Time Recovery (PITR) against the S3 Barman object store.
 - **Affected Files**:
   - `ansible/playbooks/restore-drill.yml` (new)
   - `kubernetes/infrastructure/base/data-postgres/cluster-restore-test.yaml` (new template)
+  - `.taskfiles/postgres.yml` (new)
   - `Taskfile.yml`
+  - `.taskfiles/ansible.yml`
+  - `.github/workflows/ansible-check.yml`
   - `docs/postgres-runbook.md`
-- **Implementation Steps**:
-  1. Write an Ansible playbook / Taskfile helper that reads the latest base backup metadata from Ceph RGW `s3://postgres-backups/`.
-  2. Deploy a transient `postgres-restored` `Cluster` custom resource in `data-postgres` with `spec.bootstrap.recovery`.
-  3. Wait for `postgres-restored` to reach `Ready` and execute SQL assertions comparing record counts in the `visits` table against the live cluster.
-  4. Tear down the test restore cluster cleanly.
+  - `docs/roadmap.md`
+  - `Agents.md`
+- **Implementation & Architecture Details**:
+  1. **Backup Metadata & WAL Boundary Flush**: `ansible/playbooks/restore-drill.yml` validates `cluster/postgres` readiness, reads the latest completed CloudNativePG `Backup` + `radosgw-admin` bucket stats for `postgres-backups` (logging backup ID and age), captures UTC `target_time` on the primary, commits an empty `txid_current()` XID marker strictly after `target_time`, triggers `SELECT pg_switch_wal();`, and waits until `pg_stat_archiver.last_archived_wal` confirms Ceph RGW archival.
+  2. **Transient Isolated Recovery Cluster**: `kubernetes/infrastructure/base/data-postgres/cluster-restore-test.yaml` defines a single-instance `Cluster/postgres-restored` (`ceph-block` `1Gi`, no `spec.backup`) recovering from `s3://postgres-backups/` up to `recoveryTarget.targetTime`, paired with transient `CiliumNetworkPolicy/postgres-restore-isolation` permitting Ceph RGW (`:80`) and CNPG operator (`flux-system:8000`) traffic under `platform-guardrails`.
+  3. **Concurrency-Safe Consistency Assertion & Teardown**: Compares `SELECT count(*), COALESCE(max(id), 0) FROM visits` on `postgres-restored` against `SELECT count(*) FROM visits WHERE id <= <max_id>` on live `postgres` (exact under concurrent `visit-loadgen` inserts), logs recovery duration, and tears down `postgres-restored`, its PVCs, and `postgres-restore-isolation` in an `always` block.
+  4. **Taskfile & Runbook**: Added `task postgres:backups` and `task postgres:restore_drill` in `.taskfiles/postgres.yml`, wired `restore-drill.yml` into `lint_inventory` / CI syntax checks, and documented the drill in `docs/postgres-runbook.md`.
 - **Acceptance Criteria**:
-  - Restore drill executes end-to-end without manual intervention.
+  - Restore drill executes end-to-end without manual intervention (`task postgres:restore_drill`).
   - Asserts database consistency and logs backup age and recovery time.
 
 ---

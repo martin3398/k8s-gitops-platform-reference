@@ -23,5 +23,6 @@ includes:
   ingress: .taskfiles/ingress.yml
   openbao: .taskfiles/openbao.yml
   pipeline: .taskfiles/pipeline.yml
+  postgres: .taskfiles/postgres.yml
   tofu: .taskfiles/tofu.yml
   venv: .taskfiles/venv.yml

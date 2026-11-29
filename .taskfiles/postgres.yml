@@ -1,0 +1,22 @@
+version: "3"
+
+tasks:
+  backups:
+    desc: "Inspect CloudNativePG cluster, ScheduledBackup, and Backup status"
+    preconditions:
+      - sh: 'test -f "{{.KUBECONFIG_FILE}}"'
+        msg: "Missing {{.KUBECONFIG_FILE}}. Run task ansible:get_kubeconfig_public first."
+    cmds:
+      - KUBECONFIG="{{.KUBECONFIG_FILE}}" kubectl -n data-postgres get cluster,scheduledbackup,backup -o wide
+
+  restore_drill:
+    desc: "Run non-destructive PostgreSQL backup and PITR restore verification drill"
+    deps:
+      - ":venv:check"
+    env:
+      ANSIBLE_CONFIG: "{{.ANSIBLE_CONFIG_FILE}}"
+    preconditions:
+      - sh: 'test -f "{{.INVENTORY}}"'
+        msg: "Missing ansible inventory file. Run task ansible:inventory first."
+    cmds:
+      - '{{.VENV_ANSIBLE_PLAYBOOK}} -i "{{.INVENTORY}}" ansible/playbooks/restore-drill.yml'

@@ -1,0 +1,103 @@
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: postgres-restore-isolation
+  namespace: data-postgres
+spec:
+  description: "Transient Tier 2 isolation for postgres-restored PITR verification drill"
+  endpointSelector:
+    matchLabels:
+      cnpg.io/cluster: postgres-restored
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: flux-system
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: data-postgres
+            cnpg.io/cluster: postgres-restored
+      toPorts:
+        - ports:
+            - port: "8000"
+              protocol: TCP
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: data-postgres
+            cnpg.io/cluster: postgres-restored
+      toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: data-postgres
+            cnpg.io/cluster: postgres-restored
+      toPorts:
+        - ports:
+            - port: "5432"
+              protocol: TCP
+            - port: "8000"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: rook-ceph
+      toPorts:
+        - ports:
+            - port: "80"
+              protocol: TCP
+    - toEntities:
+        - host
+        - remote-node
+      toPorts:
+        - ports:
+            - port: "80"
+              protocol: TCP
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: postgres-restored
+  namespace: data-postgres
+spec:
+  instances: 1
+  affinity:
+    nodeAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          preference:
+            matchExpressions:
+              - key: storage
+                operator: NotIn
+                values:
+                  - ceph
+  imageName: ghcr.io/cloudnative-pg/postgresql:16
+  storage:
+    size: 1Gi
+    storageClass: ceph-block
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+  bootstrap:
+    recovery:
+      source: postgres
+      recoveryTarget:
+        targetTime: "__TARGET_TIME__"
+  externalClusters:
+    - name: postgres
+      barmanObjectStore:
+        destinationPath: s3://postgres-backups/
+        endpointURL: http://rook-ceph-rgw-ceph-objectstore.rook-ceph.svc:80
+        s3Credentials:
+          accessKeyId:
+            name: postgres-backups
+            key: AWS_ACCESS_KEY_ID
+          secretAccessKey:
+            name: postgres-backups
+            key: AWS_SECRET_ACCESS_KEY
+        wal:
+          compression: gzip
