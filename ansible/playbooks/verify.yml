@@ -187,7 +187,7 @@
         --all --all-namespaces --for=condition=Ready --timeout=5m
       changed_when: false
 
-    - name: Verify OpenBao database secrets engine and dynamic credentials (TASK-P3-04)
+    - name: Verify OpenBao database secrets engine and dynamic credentials
       ansible.builtin.shell: |
         set -euo pipefail
         kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
