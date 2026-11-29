@@ -25,4 +25,5 @@ includes:
   pipeline: .taskfiles/pipeline.yml
   postgres: .taskfiles/postgres.yml
   tofu: .taskfiles/tofu.yml
+  velero: .taskfiles/velero.yml
   venv: .taskfiles/venv.yml

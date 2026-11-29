@@ -15,7 +15,7 @@ Each future task is structured with explicit objectives, affected files, impleme
 │ Status: COMPLETE (Done)  │ Status: IN PROGRESS      │ Status: COMPLETE (Done)    │
 ├──────────────────────────┴──────────────────────────┴────────────────────────────┤
 │ Phase 4: Business Continuity & Disaster Recovery (BC/DR)                         │
-│ Status: IN PROGRESS (Active Focus)                                               │
+│ Status: COMPLETE (Done)                                                          │
 └──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -52,6 +52,7 @@ Each future task is structured with explicit objectives, affected files, impleme
   - Rook-Ceph CSI VolumeSnapshotClass & Snapshot Drill (`TASK-P4-01`): Reconciled `VolumeSnapshotClass/ceph-block-snapshot` (`rook-ceph.rbd.csi.ceph.com`, `deletionPolicy: Delete`, `velero.io/csi-volumesnapshot-class: "true"`) via Flux `infrastructure-data-ceph`, automated live PVC snapshot & zero-copy clone checksum verification in `ansible/scripts/ceph_snapshot_drill.sh`, `task ceph:snapshot_drill`, and `ansible/playbooks/verify.yml`.
   - RKE2 etcd Automated Snapshots & Retention (`TASK-P4-02`): Configured hourly compressed etcd snapshots (`etcd-snapshot-schedule-cron: "0 * * * *"`, `etcd-snapshot-retention: 24`, `etcd-snapshot-compress: true`) across both `rke2_control_plane` and `cluster_join` Ansible roles, added rolling rollout playbook `ansible/playbooks/rke2-etcd-snapshots.yml` (`task ansible:etcd_snapshots`), and integrated live config + save/ls/delete verification into `ansible/playbooks/verify.yml`.
   - Automated Postgres Backup & PITR Restore Drill (`TASK-P4-03`): Implemented non-destructive Point-In-Time Recovery drill (`ansible/playbooks/restore-drill.yml`, `kubernetes/infrastructure/base/data-postgres/cluster-restore-test.yaml`, `task postgres:restore_drill`) against Ceph RGW `s3://postgres-backups/` with WAL switch/archival verification, transient `CiliumNetworkPolicy` isolation, append-only `visits` row consistency assertions, and guaranteed teardown.
+  - Velero Cluster-Wide DR & CSI Volume Snapshots (`TASK-P4-04`): Deployed Velero v1.16 (`vmware-tanzu/velero` chart `10.0.8`) with Ceph RGW `ObjectBucketClaim/velero` (`s3://velero/`), ESO `ExternalSecret` credentials, native `EnableCSI` snapshots via `VolumeSnapshotClass/ceph-block-snapshot`, daily `Schedule/platform-daily` with CNPG primary `CHECKPOINT;` hook, and automated non-destructive restore drill (`ansible/scripts/velero_restore_drill.sh`, `task velero:restore_drill`, `ansible/playbooks/verify.yml`).
 
 ---
 
@@ -430,7 +431,7 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
 │ TASK-P4-01   │ Rook-Ceph CSI VolumeSnapshotClass & Drill   │ COMPLETE (Done)│
 │ TASK-P4-02   │ RKE2 etcd Automated Snapshots & Retention   │ COMPLETE (Done)│
 │ TASK-P4-03   │ Automated Backup & PITR Restore Drill       │ COMPLETE (Done)│
-│ TASK-P4-04   │ Velero Cluster DR & Volume Snapshots        │ Medium         │
+│ TASK-P4-04   │ Velero Cluster DR & Volume Snapshots        │ COMPLETE (Done)│
 └──────────────┴─────────────────────────────────────────────┴────────────────┘
 ```
 
@@ -508,27 +509,35 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
 
 ---
 
-### `TASK-P4-04`: Velero Cluster-Wide Disaster Recovery & Volume Snapshot Orchestration
+### `TASK-P4-04`: Velero Cluster-Wide Disaster Recovery & Volume Snapshot Orchestration (Complete)
 
 - **Objective**: Deploy Velero with S3 object storage in Ceph RGW (`s3://velero/`) and CSI volume snapshot integration (`ceph-block-snapshot`) to orchestrate unified cluster-wide backup, scheduled stateful namespace backups with quiesce hooks, and automated disaster recovery restore drills.
 - **Affected Files**:
+  - `kubernetes/infrastructure/base/core-services/backup/velero/namespace.yaml` (new)
   - `kubernetes/infrastructure/base/core-services/backup/velero/objectbucketclaim.yaml` (new)
+  - `kubernetes/infrastructure/base/core-services/backup/velero/externalsecret-s3.yaml` (new)
+  - `kubernetes/infrastructure/base/core-services/backup/velero/helmrepository-vmware-tanzu.yaml` (new)
   - `kubernetes/infrastructure/base/core-services/backup/velero/helmrelease-velero.yaml` (new)
-  - `kubernetes/infrastructure/base/core-services/backup/velero/schedule-platform.yaml` (new)
   - `kubernetes/infrastructure/base/core-services/backup/velero/kustomization.yaml` (new)
-  - `kubernetes/clusters/dev/kustomization-infrastructure-core.yaml`
+  - `kubernetes/infrastructure/base/core-services/backup/velero/schedules/schedule-platform.yaml` (new)
+  - `kubernetes/infrastructure/base/core-services/backup/velero/schedules/kustomization.yaml` (new)
+  - `kubernetes/clusters/dev/kustomization-infrastructure-backup.yaml` (new)
+  - `kubernetes/clusters/dev/kustomization-infrastructure-backup-schedules.yaml` (new)
+  - `kubernetes/clusters/dev/kustomization.yaml`
+  - `ansible/scripts/velero_restore_drill.sh` (new)
   - `ansible/playbooks/verify.yml`
+  - `.taskfiles/velero.yml` (new)
   - `Taskfile.yml`
   - `docs/velero-runbook.md`
   - `docs/roadmap.md`
-- **Implementation Steps**:
-  1. Provision dedicated S3 bucket in Ceph RGW via `ObjectBucketClaim` `velero` in `velero` namespace.
-  2. Deploy Velero Helm release (Flux v2) configured with `velero-plugin-for-aws` (S3 compatible for Ceph RGW) for `BackupStorageLocation` and `velero-plugin-for-csi` for `VolumeSnapshotLocation` bound to `ceph-block-snapshot`.
-  3. Define scheduled daily platform backup (`Schedule`) targeting tenant namespaces (`data-postgres`, `data-kafka`, `openbao`, `visit-web`, `visit-processing`) with 30-day retention (`ttl: 720h`).
-  4. Configure pre/post execution backup hooks (`pre.hook.backup.velero.io/command`, `post.hook.backup.velero.io/command`) where filesystem freeze or DB flush is desirable.
-  5. Implement an automated verification drill in Ansible/Taskfile executing `velero backup create`, checking backup status, simulating a namespace recovery into a scratch namespace (`velero restore create --from-backup`), and verifying integrity.
-  6. Document operational procedures, backup inspection, and emergency disaster recovery restore workflows in `docs/velero-runbook.md`.
+  - `Agents.md`
+- **Implementation & Architecture Details**:
+  1. **Staged Flux Delivery (`dependsOn`)**: Deployed via `infrastructure-backup` (`dependsOn: [infrastructure-data-ceph]`) and `infrastructure-backup-schedules` (`dependsOn: [infrastructure-backup]`) so `StorageClass/ceph-bucket`, Ceph RGW, `VolumeSnapshotClass/ceph-block-snapshot`, and `velero.io` CRDs exist before reconciliation.
+  2. **S3 Storage & ESO Credentials**: `ObjectBucketClaim/velero` provisions `s3://velero/` in Ceph RGW; `ClusterSecretStore/k8s-velero` + `ExternalSecret/velero-credentials` format OBC keys into the AWS INI `cloud` Secret (`velero-credentials`).
+  3. **Velero v1.16 & Native CSI Snapshots**: `HelmRelease/velero` (`vmware-tanzu/velero` `10.0.8` with `releaseName: velero`, `fullnameOverride: velero`, `install/upgrade.crds: CreateReplace`) runs `velero-plugin-for-aws:v1.12.1`, `--features=EnableCSI`, `BackupStorageLocation/default`, and privileged `node-agent` in PSS-labelled `Namespace/velero`.
+  4. **Scheduled Backups & Hooks**: `Schedule/platform-daily` (`0 2 * * *`, `ttl: 720h`) backs up `data-postgres`, `data-kafka`, `openbao`, `visit-web`, and `visit-processing` with a declarative `postgres-primary-checkpoint` hook targeting `cnpg.io/instanceRole: primary`.
+  5. **Automated Restore Drill & Runbook**: `ansible/scripts/velero_restore_drill.sh` (exposed via `task velero:restore_drill` and `ansible/playbooks/verify.yml`) validates BSL `Available`, pod `pre.hook` execution, CSI snapshot backup, namespace-mapped restore into a PSS-labelled namespace, ConfigMap/SHA-256 payload/hook integrity, and `DeleteBackupRequest` cleanup.
 - **Acceptance Criteria**:
   - Velero server and node-agent pods are healthy and connected to Ceph RGW BSL (`Status: Available`).
   - CSI volume snapshots are triggered and tracked by Velero during backup via `VolumeSnapshotClass/ceph-block-snapshot`.
-  - Non-destructive test restore of a stateful application namespace passes verification in `ansible/playbooks/verify.yml`.
+  - Non-destructive test restore of a stateful application namespace passes verification in `task velero:restore_drill` and `ansible/playbooks/verify.yml`.

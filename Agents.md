@@ -101,10 +101,9 @@ Current state:
 3. `TASK-P4-05` completed: Grafana dashboard expansion with auto-discovered ConfigMaps (`grafana_dashboard: "1"`) for Rook-Ceph storage & OSD health, CloudNativePG cluster performance & replication lag, Strimzi Kafka topics & consumer group lag, and Cilium Gateway API edge traffic & latency.
 4. RKE2 etcd automated snapshots & retention completed (`TASK-P4-02` in `docs/roadmap.md`): hourly compressed local snapshots (`0 * * * *`, retention `24`), rolling rollout playbook (`ansible/playbooks/rke2-etcd-snapshots.yml`), and automated verification drill in `ansible/playbooks/verify.yml`.
 5. Automated Postgres backup & PITR restore drill completed (`TASK-P4-03` in `docs/roadmap.md`): non-destructive Barman PITR recovery drill (`ansible/playbooks/restore-drill.yml`, `cluster-restore-test.yaml`, `task postgres:restore_drill`) validating `visits` consistency against Ceph RGW `s3://postgres-backups/`.
+6. Velero cluster-wide DR & CSI volume snapshot orchestration completed (`TASK-P4-04` in `docs/roadmap.md`): Velero v1.16 on Ceph RGW `s3://velero/`, native `EnableCSI` snapshots (`ceph-block-snapshot`), daily `Schedule/platform-daily`, and automated restore drill (`ansible/scripts/velero_restore_drill.sh`, `task velero:restore_drill`, `ansible/playbooks/verify.yml`).
 
-Phase 4 remaining backlog (see `docs/roadmap.md` for canonical task specs):
-1. **Backups & DR (Ceph-Centric)**:
-   - `TASK-P4-04`: Velero cluster-wide DR & CSI volume snapshot orchestration.
+Phase 4 remaining backlog: none — all Phase 4 BC/DR tasks are complete (see `docs/roadmap.md` for remaining Phase 2 backlog items `TASK-P2-06` and `TASK-P2-07`).
 
 Exit criteria:
 - Policy violations are blocked in admission.

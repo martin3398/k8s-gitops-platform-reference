@@ -11,6 +11,8 @@
       - infrastructure-core
       - infrastructure-scheduling
       - infrastructure-data-ceph
+      - infrastructure-backup
+      - infrastructure-backup-schedules
       - infrastructure-gateway
       - infrastructure-observability
       - infrastructure-observability-alerts
@@ -103,6 +105,31 @@
     - name: Verify Rook-Ceph CSI VolumeSnapshotClass and snapshot/clone drill
       ansible.builtin.script: >-
         {{ playbook_dir }}/../scripts/ceph_snapshot_drill.sh
+        --kubectl {{ rke2_kubectl_path }}
+        --kubeconfig {{ kubeconfig }}
+      changed_when: false
+
+    - name: Wait for Velero ObjectBucketClaim to be bound
+      ansible.builtin.command: >-
+        {{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }} -n velero get
+        objectbucketclaims.objectbucket.io/velero
+        -o jsonpath='{.status.phase}'
+      register: velero_obc_phase
+      changed_when: false
+      retries: 30
+      delay: 5
+      until: velero_obc_phase.stdout == "Bound"
+
+    - name: Wait for Velero S3 credentials ExternalSecret readiness
+      ansible.builtin.command: >-
+        {{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }} -n velero wait
+        externalsecret/velero-credentials
+        --for=condition=Ready --timeout=5m
+      changed_when: false
+
+    - name: Verify Velero BSL, CSI snapshots, hooks, and non-destructive namespace restore drill (TASK-P4-04)
+      ansible.builtin.script: >-
+        {{ playbook_dir }}/../scripts/velero_restore_drill.sh
         --kubectl {{ rke2_kubectl_path }}
         --kubeconfig {{ kubeconfig }}
       changed_when: false

@@ -1,0 +1,20 @@
+version: "3"
+
+tasks:
+  status:
+    desc: "Show Velero BackupStorageLocations, Schedules, Backups, and pod status"
+    preconditions:
+      - sh: 'test -f "{{.KUBECONFIG_FILE}}"'
+        msg: "Missing {{.KUBECONFIG_FILE}}. Run task ansible:get_kubeconfig_public first."
+    cmds:
+      - KUBECONFIG="{{.KUBECONFIG_FILE}}" kubectl -n velero get pods,backupstoragelocations.velero.io,schedules.velero.io,backups.velero.io,restores.velero.io -o wide
+
+  restore_drill:
+    desc: "Run non-destructive Velero BSL, CSI VolumeSnapshot, hook, and namespace restore drill"
+    preconditions:
+      - sh: 'test -f "{{.KUBECONFIG_FILE}}"'
+        msg: "Missing {{.KUBECONFIG_FILE}}. Run task ansible:get_kubeconfig_public first."
+      - sh: 'command -v jq >/dev/null 2>&1'
+        msg: "jq is required in PATH"
+    cmds:
+      - bash ansible/scripts/velero_restore_drill.sh --kubeconfig "{{.KUBECONFIG_FILE}}"

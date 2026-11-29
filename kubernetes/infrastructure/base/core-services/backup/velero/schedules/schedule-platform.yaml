@@ -1,0 +1,46 @@
+apiVersion: velero.io/v1
+kind: Schedule
+metadata:
+  name: platform-daily
+  namespace: velero
+spec:
+  schedule: "0 2 * * *"
+  template:
+    includedNamespaces:
+      - data-postgres
+      - data-kafka
+      - openbao
+      - visit-web
+      - visit-processing
+    snapshotVolumes: true
+    csiSnapshotTimeout: 10m
+    storageLocation: default
+    ttl: 720h0m0s
+    hooks:
+      resources:
+        - name: postgres-primary-checkpoint
+          includedNamespaces:
+            - data-postgres
+          includedResources:
+            - pods
+          labelSelector:
+            matchLabels:
+              cnpg.io/instanceRole: primary
+          pre:
+            - exec:
+                container: postgres
+                command:
+                  - /bin/sh
+                  - -c
+                  - psql -U postgres -c "CHECKPOINT;"
+                onError: Fail
+                timeout: 30s
+          post:
+            - exec:
+                container: postgres
+                command:
+                  - /bin/sh
+                  - -c
+                  - echo velero-checkpoint-complete
+                onError: Continue
+                timeout: 15s

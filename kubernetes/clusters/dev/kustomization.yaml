@@ -5,6 +5,8 @@ resources:
   - kustomization-infrastructure-core.yaml
   - kustomization-infrastructure-scheduling.yaml
   - kustomization-infrastructure-data-ceph.yaml
+  - kustomization-infrastructure-backup.yaml
+  - kustomization-infrastructure-backup-schedules.yaml
   - kustomization-infrastructure-gateway.yaml
   - kustomization-infrastructure-security.yaml
   - kustomization-infrastructure-data-postgres.yaml

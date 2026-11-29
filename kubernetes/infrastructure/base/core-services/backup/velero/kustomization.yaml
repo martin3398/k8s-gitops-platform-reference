@@ -1,0 +1,8 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - objectbucketclaim.yaml
+  - externalsecret-s3.yaml
+  - helmrepository-vmware-tanzu.yaml
+  - helmrelease-velero.yaml
