@@ -19,6 +19,7 @@ This runbook covers the Ceph baseline deployed by Flux with Rook.
 - `kubernetes/infrastructure/base/data-ceph/cephobjectstore.yaml`
 - `kubernetes/infrastructure/base/data-ceph/storageclass-ceph-block.yaml`
 - `kubernetes/infrastructure/base/data-ceph/storageclass-ceph-bucket.yaml`
+- `kubernetes/infrastructure/base/data-ceph/volumesnapshotclass.yaml`
 - `kubernetes/infrastructure/base/data-ceph/toolbox.yaml`
 
 
@@ -182,11 +183,15 @@ kubectl -n data-postgres get pvc -o wide
 
 Rook-Ceph RBD supports instantaneous Copy-on-Write (CoW) snapshots via the Kubernetes CSI Snapshotting specification (`snapshot.storage.k8s.io/v1`).
 
+- **Cluster SnapshotClass**: `VolumeSnapshotClass/ceph-block-snapshot` (`kubernetes/infrastructure/base/data-ceph/volumesnapshotclass.yaml`) binds driver `rook-ceph.rbd.csi.ceph.com` with `deletionPolicy: Delete` and `velero.io/csi-volumesnapshot-class: "true"`.
+- **Controllers**: RKE2's bundled `rke2-snapshot-controller` in `kube-system` coordinates `VolumeSnapshot` / `VolumeSnapshotContent` objects with Rook's `csi-snapshotter` sidecar in `rook-ceph`.
+- **Automated Verification Drill**: Run `task ceph:snapshot_drill` (or `task ansible:verify` via `ansible/scripts/ceph_snapshot_drill.sh`) to verify `VolumeSnapshotClass/ceph-block-snapshot`, controller/sidecar readiness, live PVC snapshot creation, zero-copy PVC clone restore, and SHA-256 data integrity in an ephemeral namespace.
+
 ### Architectural Distinction
 - **Tier 1 S3 Backups (Barman / Raft)**: Application-consistent backups for disaster recovery and Point-in-Time Recovery (PITR).
-- **CSI VolumeSnapshots (`ceph-block-snapshot`)**: Storage-level block pointer freeze ($\sim 200\text{ ms}$). Ideal as a zero-cost safety net immediately before risky database migrations, Helm upgrades, or for spawning instant read-write clone staging environments without copying data over the network.
+- **CSI VolumeSnapshots (`ceph-block-snapshot`)**: Storage-level block pointer freeze (~200 ms). Ideal as a zero-cost safety net immediately before risky database migrations, Helm upgrades, or for spawning instant read-write clone staging environments without copying data over the network.
 
-### Snapshot & Clone Workflow
+### Snapshot, Clone & Rollback Workflow
 1. **Take Snapshot of Live PVC**:
    ```yaml
    apiVersion: snapshot.storage.k8s.io/v1
@@ -201,7 +206,9 @@ Rook-Ceph RBD supports instantaneous Copy-on-Write (CoW) snapshots via the Kuber
    ```
 2. **Inspect Snapshot Readiness**:
    ```bash
+   kubectl get volumesnapshotclass ceph-block-snapshot
    kubectl -n data-postgres get volumesnapshot postgres-pre-upgrade-snap
+   kubectl get volumesnapshotcontent
    # Wait for READYTOUSE: true
    ```
 3. **Provision Cloned PVC from Snapshot (`dataSource`)**:
@@ -222,8 +229,13 @@ Rook-Ceph RBD supports instantaneous Copy-on-Write (CoW) snapshots via the Kuber
        requests:
          storage: 10Gi
    ```
+4. **Pre-Upgrade Rollback Procedure**:
+   - Scale down or quiesce the target workload before restoring/swapping PVCs.
+   - Provision a new PVC referencing the pre-upgrade `VolumeSnapshot` via `spec.dataSource` (step 3).
+   - Point the workload's `claimName` to the restored PVC (or recreate the PVC with the restored volume) and scale the workload back up.
+   - Delete temporary `VolumeSnapshot` objects once the upgrade is confirmed healthy so Ceph RBD snapshot layers are reclaimed.
 
 ## Roadmap & Hardening Tasks
 
 - **OSD Failure Drills & RGW Retention (`TASK-P2-06`)**: Document and test worker disk replacement workflows, and configure object expiration lifecycle rules on the `loki` S3 bucket.
-- **Rook-Ceph CSI VolumeSnapshotClass & Snapshot Drill (`TASK-P4-01`)**: Establish the cluster-scoped `VolumeSnapshotClass` (`ceph-block-snapshot`) and automated verification drill for pre-upgrade rollback anchors and zero-copy clone restores.
+- **Rook-Ceph CSI VolumeSnapshotClass & Snapshot Drill (`TASK-P4-01`)**: Implemented (`VolumeSnapshotClass/ceph-block-snapshot`, `ansible/scripts/ceph_snapshot_drill.sh`, `task ceph:snapshot_drill`, and `ansible/playbooks/verify.yml`).

@@ -100,6 +100,13 @@
         executable: /bin/bash
       changed_when: false
 
+    - name: Verify Rook-Ceph CSI VolumeSnapshotClass and snapshot/clone drill
+      ansible.builtin.script: >-
+        {{ playbook_dir }}/../scripts/ceph_snapshot_drill.sh
+        --kubectl {{ rke2_kubectl_path }}
+        --kubeconfig {{ kubeconfig }}
+      changed_when: false
+
     - name: Wait for observability workload readiness
       ansible.builtin.command: >-
         {{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }} -n monitoring wait pod

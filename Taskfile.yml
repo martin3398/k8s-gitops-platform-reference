@@ -18,6 +18,7 @@ vars:
 
 includes:
   ansible: .taskfiles/ansible.yml
+  ceph: .taskfiles/ceph.yml
   env: .taskfiles/env.yml
   ingress: .taskfiles/ingress.yml
   openbao: .taskfiles/openbao.yml

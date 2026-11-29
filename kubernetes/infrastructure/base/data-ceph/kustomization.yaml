@@ -6,4 +6,5 @@ resources:
   - cephobjectstore.yaml
   - storageclass-ceph-block.yaml
   - storageclass-ceph-bucket.yaml
+  - volumesnapshotclass.yaml
   - toolbox.yaml

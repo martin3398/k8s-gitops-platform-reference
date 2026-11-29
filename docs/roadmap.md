@@ -48,6 +48,9 @@ Each future task is structured with explicit objectives, affected files, impleme
   - Grafana Platform Dashboards Coverage (`TASK-P3-03`): Expanded Grafana dashboard coverage with 4 auto-discovered ConfigMaps (`grafana_dashboard: "1"`) providing real-time visibility into Rook-Ceph storage & OSD health, CloudNativePG cluster performance & replication lag, Strimzi Kafka brokers, topics & consumer group lag, and Cilium Gateway API traffic, latency & HTTP error rates.
   - Platform SRE Multi-Burn-Rate Alerting Rules (`TASK-P3-04`): Declarative `PrometheusRule/platform-sre-alerts` reconciled via Flux `infrastructure-observability-alerts` (`dependsOn: [infrastructure-observability]`) with 99.9% Cilium Gateway API multi-window multi-burn-rate SLO rules, critical alerts for Ceph, CloudNativePG, and Strimzi Kafka/DLQ, Grafana dashboard triage links, and automated Prometheus `/api/v1/rules` verification.
 
+- **Phase 4 (Business Continuity & Disaster Recovery)**:
+  - Rook-Ceph CSI VolumeSnapshotClass & Snapshot Drill (`TASK-P4-01`): Reconciled `VolumeSnapshotClass/ceph-block-snapshot` (`rook-ceph.rbd.csi.ceph.com`, `deletionPolicy: Delete`, `velero.io/csi-volumesnapshot-class: "true"`) via Flux `infrastructure-data-ceph`, automated live PVC snapshot & zero-copy clone checksum verification in `ansible/scripts/ceph_snapshot_drill.sh`, `task ceph:snapshot_drill`, and `ansible/playbooks/verify.yml`.
+
 ---
 
 # Phase 2 - Stateful Data Platform & Enterprise Secrets Backlog
@@ -422,7 +425,7 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
 ├──────────────┬─────────────────────────────────────────────┬────────────────┤
 │ ID           │ Task Title                                  │ Priority       │
 ├──────────────┼─────────────────────────────────────────────┼────────────────┤
-│ TASK-P4-01   │ Rook-Ceph CSI VolumeSnapshotClass & Drill   │ Medium         │
+│ TASK-P4-01   │ Rook-Ceph CSI VolumeSnapshotClass & Drill   │ COMPLETE (Done)│
 │ TASK-P4-02   │ RKE2 etcd Automated Snapshots & Retention   │ Medium         │
 │ TASK-P4-03   │ Automated Backup & PITR Restore Drill       │ Medium         │
 │ TASK-P4-04   │ Velero Cluster DR & Volume Snapshots        │ Medium         │
@@ -431,20 +434,22 @@ This platform adheres to an on-premise, cloud-agnostic **Two-Tier (3-2-1) Backup
 
 ---
 
-### `TASK-P4-01`: Rook-Ceph CSI VolumeSnapshotClass & Snapshot Drill
+### `TASK-P4-01`: Rook-Ceph CSI VolumeSnapshotClass & Snapshot Drill (Complete)
 
 - **Objective**: Establish Kubernetes CSI storage snapshot capabilities for Rook-Ceph RBD block volumes to enable instantaneous pre-upgrade rollback anchors and zero-copy test cloning.
 - **Affected Files**:
   - `kubernetes/infrastructure/base/data-ceph/volumesnapshotclass.yaml` (new)
   - `kubernetes/infrastructure/base/data-ceph/kustomization.yaml`
+  - `ansible/scripts/ceph_snapshot_drill.sh` (new)
   - `ansible/playbooks/verify.yml`
+  - `.taskfiles/ceph.yml` (new)
   - `Taskfile.yml`
   - `docs/ceph-runbook.md`
-- **Implementation Steps**:
-  1. Define a cluster-scoped `VolumeSnapshotClass` named `ceph-block-snapshot` referencing `rook-ceph.rbd.csi.ceph.com` with `deletionPolicy: Delete`.
-  2. Verify that RKE2's bundled `external-snapshotter` controller discovers the class and binds with Rook's `csi-snapshotter` sidecar.
-  3. Implement an automated drill (in Ansible/Taskfile) that provisions a test PVC, writes sample data, executes a `VolumeSnapshot`, provisions a cloned PVC from the `dataSource`, verifies file checksums, and cleans up.
-  4. Document snapshot workflows and rollback procedures in `docs/ceph-runbook.md`.
+- **Implementation & Architecture Details**:
+  1. Defined cluster-scoped `VolumeSnapshotClass/ceph-block-snapshot` referencing `rook-ceph.rbd.csi.ceph.com` with `deletionPolicy: Delete`, `rook-csi-rbd-provisioner` snapshotter secret, and `velero.io/csi-volumesnapshot-class: "true"` for `TASK-P4-04` discovery.
+  2. Verified RKE2 `rke2-snapshot-controller` in `kube-system` and Rook v1.19.5 `csi-snapshotter` sidecar in `rook-ceph.rbd.csi.ceph.com-ctrlplugin`.
+  3. Implemented shared non-destructive drill (`ansible/scripts/ceph_snapshot_drill.sh`), exposed via `task ceph:snapshot_drill` and integrated into `ansible/playbooks/verify.yml`: provisions an ephemeral PSS-`baseline` namespace, writes a payload to a `ceph-block` PVC, takes a `VolumeSnapshot`, clones a new PVC from `dataSource`, verifies matching SHA-256 checksums, and cleans up.
+  4. Documented CSI snapshot, clone, and pre-upgrade rollback workflows in `docs/ceph-runbook.md`.
 - **Acceptance Criteria**:
   - `VolumeSnapshotClass` is reconcilable via Flux under `infrastructure-data-ceph`.
   - Creating a `VolumeSnapshot` against a live PVC transitions to `readyToUse: true` within seconds.
