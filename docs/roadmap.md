@@ -12,7 +12,7 @@ Each future task is structured with explicit objectives, affected files, impleme
 │                            STATUS SUMMARY BY PHASE                               │
 ├──────────────────────────┬──────────────────────────┬────────────────────────────┤
 │ Phase 1: Foundation      │ Phase 2: Data & Events   │ Phase 3: Security & SRE    │
-│ Status: COMPLETE (Done)  │ Status: IN PROGRESS      │ Status: COMPLETE (Done)    │
+│ Status: COMPLETE (Done)  │ Status: COMPLETE (Done)  │ Status: COMPLETE (Done)    │
 ├──────────────────────────┴──────────────────────────┴────────────────────────────┤
 │ Phase 4: Business Continuity & Disaster Recovery (BC/DR)                         │
 │ Status: COMPLETE (Done)                                                          │
@@ -41,6 +41,7 @@ Each future task is structured with explicit objectives, affected files, impleme
   - Strimzi Kafka KRaft Listener Security & ACLs (`TASK-P2-04`): Strimzi KRaft 3-node HA cluster on `ceph-block`, mTLS client authentication on port 9093 with dynamic cert reload, and least-privilege `KafkaUser` ACLs.
   - Kafka Dead Letter Queue (DLQ) & Retry Architecture (`TASK-P2-05`): Dedicated `visits.dead-letter` topic (30 partitions, 14-day retention), fast-path poison pill isolation, 3 explicit retries (4 total attempts) with linear stepped backoff, and isolated PostgreSQL database transactions (`sql.Tx`).
   - Ceph OSD Failure Drill & Loki S3 Retention Policy (`TASK-P2-06`): RGW S3 bucket lifecycle retention (`expire-loki-chunks-14d`, 14-day expiration + 1-day multipart abort on `loki-chunks`) applied via `Job/loki-bootstrap-buckets` and verified via `ansible/scripts/ceph_loki_lifecycle.sh` in `ansible/playbooks/verify.yml`, plus automated OSD removal/disk wipe/recovery drill (`ansible/playbooks/ceph-osd-drill.yml`, `task ceph:osd_drill`) and EBS replacement runbook in `docs/ceph-runbook.md`.
+  - Kafka Event Stream Archiving to Ceph RGW S3 (`TASK-P2-07`): `ObjectBucketClaim/kafka-archive` (`s3://kafka-archive/`), dedicated mTLS `KafkaUser/kafka-archiver`, `CiliumNetworkPolicy/kafka-archive-isolation`, and hourly `CronJob/kafka-topic-archive` exporting gzipped NDJSON topic segments (`visits.requested`, `visits.dead-letter`) with S3-persisted per-partition offset checkpoints (`_state/offsets.tsv`), plus `task kafka:*` helpers and `docs/kafka-runbook.md` replay procedures.
 
 - **Phase 3 (Platform Security, Governance & SRE Observability)**:
   - Observability Telemetry Baseline: `kube-prometheus-stack`, Promtail, distributed Loki on Ceph S3, Prometheus Kafka Exporter, Prometheus Adapter with HPA on `kafka_consumergroup_lag_sum`.
@@ -71,7 +72,7 @@ Each future task is structured with explicit objectives, affected files, impleme
 │ TASK-P2-04   │ Kafka Listener Security (mTLS) & ACLs       │ COMPLETE (Done)│
 │ TASK-P2-05   │ Dead Letter Queue (DLQ) for Visit Events    │ COMPLETE (Done)│
 │ TASK-P2-06   │ Ceph OSD Failure Drill & S3 Retention Policy│ COMPLETE (Done)│
-│ TASK-P2-07   │ Kafka Event Stream Archiving to Ceph RGW S3 │ Medium         │
+│ TASK-P2-07   │ Kafka Event Stream Archiving to Ceph RGW S3 │ COMPLETE (Done)│
 └──────────────┴─────────────────────────────────────────────┴────────────────┘
 ```
 
@@ -227,18 +228,27 @@ Each future task is structured with explicit objectives, affected files, impleme
 
 ---
 
-### `TASK-P2-07`: Kafka Event Stream Archiving to Ceph RGW S3
+### `TASK-P2-07`: Kafka Event Stream Archiving to Ceph RGW S3 (Complete)
 
 - **Objective**: Establish long-term event archiving by exporting committed Kafka topic records (`visits.requested`, `visits.dead-letter`) into Ceph RGW object storage (`s3://kafka-archive/`) to decouple retention from local NVMe OSD disk capacity.
 - **Affected Files**:
   - `kubernetes/infrastructure/base/data-kafka/objectbucketclaim.yaml` (new)
+  - `kubernetes/infrastructure/base/data-kafka/kafkauser-archive.yaml` (new)
   - `kubernetes/infrastructure/base/data-kafka/cronjob-topic-archive.yaml` (new)
+  - `kubernetes/infrastructure/base/data-kafka/cilium-network-policy.yaml`
   - `kubernetes/infrastructure/base/data-kafka/kustomization.yaml`
+  - `.taskfiles/kafka.yml` (new)
+  - `Taskfile.yml`
+  - `ansible/playbooks/verify.yml`
   - `docs/kafka-runbook.md`
-- **Implementation Steps**:
-  1. Define an `ObjectBucketClaim` `kafka-archive` in the `data-kafka` namespace to dynamically provision an S3 bucket in Ceph RGW.
-  2. Deploy a lightweight batch consumer CronJob / archiver container connecting to Kafka under mTLS and streaming batch topic segments to `s3://kafka-archive/`.
-  3. Document topic replay / recovery procedures from S3 archives in `docs/kafka-runbook.md`.
+  - `docs/roadmap.md`
+  - `Agents.md`
+- **Implementation & Architecture Details**:
+  1. **Local Object Storage**: `ObjectBucketClaim/kafka-archive` (`storageClassName: ceph-bucket`) dynamically provisions `s3://kafka-archive/` in Ceph RGW and injects `Secret/kafka-archive` and `ConfigMap/kafka-archive` into `data-kafka`.
+  2. **Least-Privilege mTLS Identity**: Dedicated `KafkaUser/kafka-archiver` (avoiding Secret name collision with `Secret/kafka-archive`) grants read-only `Read` + `Describe` ACLs on `visits.requested` and `visits.dead-letter`.
+  3. **Three-Stage Incremental Batch CronJob**: `CronJob/kafka-topic-archive` (`15 * * * *`, `concurrencyPolicy: Forbid`) uses `aws-cli:2.17.53` (`fetch-state`), `edenhill/kcat:1.7.1` (`export-topics`), and `aws-cli:2.17.53` (`upload-s3`). Explicitly reads per-partition offsets (`-C -e -J -p <p> -o <next_offset>`) with checkpoints persisted at `s3://kafka-archive/_state/offsets.tsv` only after gzipped NDJSON segments (`topics/<topic>/dt=<YYYY-MM-DD>/<topic>-<timestamp>.ndjson.gz`) upload successfully—preventing any impact on `visit-processor-v1` consumer group lag or HPA.
+  4. **Cilium Tier 2 Egress Policy**: Added `CiliumNetworkPolicy/kafka-archive-isolation` permitting port `9093` to Kafka brokers and port `80` to `rook-ceph` / `host` / `remote-node` for Ceph RGW host-network access.
+  5. **Operator Tooling, Verification & Replay Docs**: Added `task kafka:status`, `task kafka:archive`, and `task kafka:list_archives` in `.taskfiles/kafka.yml`, integrated OBC/KafkaUser/CronJob/CNP checks + an on-demand verification job into `ansible/playbooks/verify.yml`, and documented S3 archive layout and `kcat -P` mTLS replay procedures in `docs/kafka-runbook.md`.
 - **Acceptance Criteria**:
   * Topic messages are periodically archived to Ceph RGW `s3://kafka-archive/`.
   * Archival process operates cleanly without degrading real-time consumer group lag.

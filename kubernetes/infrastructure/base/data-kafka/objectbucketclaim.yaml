@@ -1,0 +1,8 @@
+apiVersion: objectbucket.io/v1alpha1
+kind: ObjectBucketClaim
+metadata:
+  name: kafka-archive
+  namespace: data-kafka
+spec:
+  bucketName: kafka-archive
+  storageClassName: ceph-bucket

@@ -101,6 +101,92 @@ DLQ messages contain a structured JSON envelope:
 }
 ```
 
+## Event Stream Archiving to Ceph RGW S3
+
+Committed records from `visits.requested` and `visits.dead-letter` are periodically exported to Ceph RGW object storage (`s3://kafka-archive/`) so long-term event retention is decoupled from broker NVMe OSD PVC capacity (`1Gi`).
+
+### Architecture
+- **Bucket Provisioning**: `ObjectBucketClaim/kafka-archive` (`kubernetes/infrastructure/base/data-kafka/objectbucketclaim.yaml`) provisions `s3://kafka-archive/` via `StorageClass/ceph-bucket` and populates `Secret/kafka-archive` and `ConfigMap/kafka-archive` in `data-kafka`.
+- **Dedicated Identity & ACLs**: `KafkaUser/kafka-archiver` (`kubernetes/infrastructure/base/data-kafka/kafkauser-archive.yaml`) issues an isolated mTLS client certificate (`Secret/kafka-archiver`) with read-only topic ACLs (`Read`, `Describe`) on `visits.requested` and `visits.dead-letter`.
+- **Zero Lag Interference**: `CronJob/kafka-topic-archive` (`schedule: "15 * * * *"`) uses `edenhill/kcat:1.7.1` in explicit per-partition batch mode (`-C -e -J -p <partition> -o <next_offset>`) instead of a Kafka consumer group. This avoids creating idle consumer group lag in Grafana or impacting `visit-processor-v1` HPA scaling.
+- **Network Isolation**: `CiliumNetworkPolicy/kafka-archive-isolation` allows `kafka-topic-archive` pods egress to Kafka brokers on port `9093` and Ceph RGW on port `80`.
+
+### S3 Archive Layout
+```text
+s3://kafka-archive/
+├── _state/
+│   └── offsets.tsv                                       # Tab-separated <topic> <partition> <next_offset> checkpoint
+└── topics/
+    ├── visits.requested/
+    │   └── dt=YYYY-MM-DD/visits.requested-YYYYMMDD_HHMMSS.ndjson.gz
+    └── visits.dead-letter/
+        └── dt=YYYY-MM-DD/visits.dead-letter-YYYYMMDD_HHMMSS.ndjson.gz
+```
+
+Each line in the gzipped NDJSON segment is a `kcat -J` JSON envelope containing `topic`, `partition`, `offset`, `tstype`, `ts`, `key`, and `payload`. The `_state/offsets.tsv` checkpoint is uploaded only after all segment uploads succeed.
+
+### Operator Commands
+```bash
+# Check Kafka cluster, topics, users, OBC, and archiver CronJob/Jobs
+task kafka:status
+
+# Trigger an immediate archival run and inspect logs
+task kafka:archive
+
+# List archived segments and offset state in Ceph RGW
+task kafka:list_archives
+```
+
+### Topic Replay & Recovery from S3 Archives
+1. **Inspect available archive segments**:
+   ```bash
+   task kafka:list_archives
+   ```
+2. **Download and inspect a segment locally (or via an ephemeral pod with `app.kubernetes.io/name=kafka-topic-archive`)**:
+   ```bash
+   kubectl -n data-kafka run kafka-replay --rm -it --restart=Never \
+     --labels="app.kubernetes.io/name=kafka-topic-archive" \
+     --image=public.ecr.aws/aws-cli/aws-cli:2.17.53 \
+     --env="AWS_ACCESS_KEY_ID=$(kubectl -n data-kafka get secret kafka-archive -o jsonpath='{.data.AWS_ACCESS_KEY_ID}' | base64 -d)" \
+     --env="AWS_SECRET_ACCESS_KEY=$(kubectl -n data-kafka get secret kafka-archive -o jsonpath='{.data.AWS_SECRET_ACCESS_KEY}' | base64 -d)" \
+     --env="AWS_DEFAULT_REGION=us-east-1" \
+     --env="AWS_EC2_METADATA_DISABLED=true" \
+     --command -- aws --endpoint-url="http://$(kubectl -n data-kafka get cm kafka-archive -o jsonpath='{.data.BUCKET_HOST}'):$(kubectl -n data-kafka get cm kafka-archive -o jsonpath='{.data.BUCKET_PORT}')" \
+     s3 cp s3://kafka-archive/topics/visits.requested/dt=YYYY-MM-DD/visits.requested-YYYYMMDD_HHMMSS.ndjson.gz - | gzip -dc | head -n 5
+   ```
+3. **Replay payloads back into a Kafka topic under mTLS**:
+   Extract the raw `.payload` (and optional `.key`) from the downloaded `.ndjson.gz` file with `jq` and produce with `kcat -P` using a `KafkaUser` that holds `Write` ACLs on the target topic (e.g., `visit-gateway` for `visits.requested`, or `visit-processor` for `visits.dead-letter`):
+   ```bash
+   gzip -dc visits.requested-YYYYMMDD_HHMMSS.ndjson.gz \
+     | jq -rc '(.key // "") + "\t" + .payload' \
+     | kubectl -n data-kafka run kcat-replay --rm -i --restart=Never \
+       --image=edenhill/kcat:1.7.1 \
+       --overrides='{
+         "spec": {
+           "containers": [{
+             "name": "kcat-replay",
+             "image": "edenhill/kcat:1.7.1",
+             "stdin": true,
+             "volumeMounts": [
+               {"name": "cluster-ca", "mountPath": "/etc/kafka/ca", "readOnly": true},
+               {"name": "user-tls", "mountPath": "/etc/kafka/tls", "readOnly": true}
+             ]
+           }],
+           "volumes": [
+             {"name": "cluster-ca", "secret": {"secretName": "kafka-cluster-ca-cert"}},
+             {"name": "user-tls", "secret": {"secretName": "visit-gateway"}}
+           ]
+         }
+       }' -- \
+       -b kafka-kafka-bootstrap.data-kafka.svc:9093 \
+       -X security.protocol=SSL \
+       -X ssl.ca.location=/etc/kafka/ca/ca.crt \
+       -X ssl.certificate.location=/etc/kafka/tls/user.crt \
+       -X ssl.key.location=/etc/kafka/tls/user.key \
+       -t visits.requested -P -K $'\t'
+   ```
+   *(For `visits.dead-letter` recovery, use `user-tls` secret `visit-processor` and `-t visits.dead-letter`, or strip the DLQ envelope via `jq -r '.payload | fromjson | .original_payload'` if re-driving repaired events into `visits.requested` with `visit-gateway`.)*
+
 ## Observability & Dashboards
 
 Kafka brokers, topic throughput, consumer lag, and Dead Letter Queue events are continuously monitored in Grafana:
@@ -144,5 +230,6 @@ If Kafka stays `NotReady`, verify that `spec.kafka.version` is supported by the 
 
 - **Dead Letter Queue (`TASK-P3-06`)**: Implemented (Dedicated `visits.dead-letter` topic and `visit-processor` poison message routing).
 - **Listener Security & ACLs (`TASK-P3-05`)**: Implemented (Enforced mTLS client certificate authentication on port 9093, least-privilege `KafkaUser` ACLs, and ESO automated secret projection).
-- **Network Policy Isolation (`TASK-P4-02`)**: Complete. Enforced via `kafka-broker-isolation` and `kafka-internal-clients-isolation` (`CiliumNetworkPolicy`) restricting port 9093 mTLS ingress strictly to `visit-gateway`, `visit-processor`, and `prometheus-kafka-exporter`; KRaft peer controller and replication ports 9090/9091 restricted to broker pods and Strimzi operator.
+- **Network Policy Isolation (`TASK-P4-02` / `TASK-P3-01`)**: Complete. Enforced via `kafka-broker-isolation`, `kafka-internal-clients-isolation`, and `kafka-archive-isolation` (`CiliumNetworkPolicy`) restricting port 9093 mTLS ingress strictly to `visit-gateway`, `visit-processor`, `prometheus-kafka-exporter`, and `kafka-topic-archive`; KRaft peer controller and replication ports 9090/9091 restricted to broker pods and Strimzi operator.
+- **Event Stream Archiving (`TASK-P2-07`)**: Complete. `ObjectBucketClaim/kafka-archive` provisions Ceph RGW `s3://kafka-archive/`, `KafkaUser/kafka-archiver` enforces least-privilege read ACLs, and `CronJob/kafka-topic-archive` exports gzipped NDJSON batches with S3-persisted offset state.
 

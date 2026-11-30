@@ -71,3 +71,40 @@ spec:
         - ports:
             - port: "9093"
               protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: kafka-archive-isolation
+  namespace: data-kafka
+spec:
+  description: "Tier 2: Egress isolation for Kafka topic archive CronJob to Kafka mTLS and Ceph RGW S3"
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: kafka-topic-archive
+  egress:
+    # 1. Allow connecting to Kafka brokers on mTLS port 9093
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: data-kafka
+            strimzi.io/cluster: kafka
+      toPorts:
+        - ports:
+            - port: "9093"
+              protocol: TCP
+    # 2. Allow uploading topic archives to Ceph RGW (S3) on port 80 in rook-ceph
+    # (CephCluster uses network.provider=host, so RGW runs on node hostNetwork -> host/remote-node entities)
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: rook-ceph
+      toPorts:
+        - ports:
+            - port: "80"
+              protocol: TCP
+    - toEntities:
+        - host
+        - remote-node
+      toPorts:
+        - ports:
+            - port: "80"
+              protocol: TCP

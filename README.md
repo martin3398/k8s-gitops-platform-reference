@@ -12,17 +12,19 @@ AWS-based production-grade Kubernetes platform reference architecture with autom
 
 ## Done
 
-- Phase 1 infra and cluster bootstrap are implemented.
-- Phase 2 GitOps platform and workloads are implemented.
-- Phase 5 RKE2 migration is implemented.
-- Phase 6 Gateway API edge migration is implemented.
-- Visit demo delivery and image automation are implemented.
-- OpenBao (with scheduled Ceph RGW Raft snapshots and restore automation), Postgres (with Ceph RGW WAL archiving and scheduled backups), Kafka (with mTLS security and Dead Letter Queueing), Ceph, observability, load generation, and autoscaling are implemented baselines.
-- Loki distributed mode on Ceph object storage is implemented.
+- **Phase 1 (Foundation & Edge)**: OpenTofu AWS VPC/EC2 infrastructure, RKE2 3+3 HA cluster bootstrap, Cilium CNI & Gateway API edge, Flux v2 GitOps, GitHub Actions CI/CD, and `visit-demo` image automation are implemented.
+- **Phase 2 (Data Platform & Secrets)**:
+  - Ceph/Rook storage baseline (`ceph-block` + RGW S3) with 14-day Loki chunk S3 lifecycle retention and automated OSD replacement drill.
+  - CloudNativePG PostgreSQL HA cluster with continuous WAL archiving, daily backups to Ceph RGW (`s3://postgres-backups/`), and automated PITR restore drill.
+  - OpenBao HA Raft cluster with scheduled snapshots to Ceph RGW (`s3://openbao-backups/`), restore automation, and dynamic PostgreSQL credentials via ESO `VaultDynamicSecret`.
+  - Strimzi Kafka KRaft cluster with mTLS client auth, least-privilege `KafkaUser` ACLs, `visits.dead-letter` DLQ, and hourly S3 event archiving (`s3://kafka-archive/`).
+- **Phase 3 (Security, Governance & SRE Observability)**: Cilium 2-tier East-West network policies, 3-tier Pod Security Standards + Kyverno `Enforce` mode, distributed Loki on Ceph S3, Grafana platform dashboards, and `PrometheusRule` multi-burn-rate SLO/infra alerts.
+- **Phase 4 (Business Continuity & Disaster Recovery)**: Rook-Ceph CSI `VolumeSnapshotClass` + clone drill, automated RKE2 etcd snapshots, CNPG PITR restore drill, and Velero v1.16 cluster DR with CSI snapshots.
+- **Platform Migrations**: RKE2 runtime migration (Phase 5) and Cilium Gateway API edge migration (Phase 6) are implemented.
 
-## Open
+## Roadmap Status
 
-- See `docs/roadmap.md` for the modular task backlog across Phase 3 (stateful hardening) and Phase 4 (resilience, backup, policy, security).
+- All Phase 1 through Phase 4 backlog tasks in `docs/roadmap.md` are complete. See `docs/roadmap.md` for full implementation details and acceptance criteria.
 
 ## Start Here
 
@@ -36,6 +38,7 @@ AWS-based production-grade Kubernetes platform reference architecture with autom
 - `docs/deployment-pipeline-runbook.md`
 - `docs/gateway-runbook.md`
 - `docs/github-actions-runbook.md`
+- `docs/ansible-ci-runbook.md`
 - `docs/phase1-infra-runbook.md`
 - `docs/roadmap.md`
 - `docs/visit-demo-runbook.md`
@@ -44,6 +47,8 @@ AWS-based production-grade Kubernetes platform reference architecture with autom
 - `docs/kafka-runbook.md`
 - `docs/postgres-runbook.md`
 - `docs/observability-runbook.md`
+- `docs/kyverno-runbook.md`
+- `docs/velero-runbook.md`
 - `docs/scheduling-runbook.md`
 
 ## Conventions

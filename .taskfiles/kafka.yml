@@ -1,0 +1,41 @@
+version: "3"
+
+tasks:
+  status:
+    desc: "Show Kafka cluster, topics, users, OBC, and archiver CronJob status"
+    preconditions:
+      - sh: 'test -f "{{.KUBECONFIG_FILE}}"'
+        msg: "Missing {{.KUBECONFIG_FILE}}. Run task ansible:get_kubeconfig_public first."
+    cmds:
+      - KUBECONFIG="{{.KUBECONFIG_FILE}}" kubectl -n data-kafka get kafka,kafkatopic,kafkauser,objectbucketclaim,cronjob,jobs -o wide
+
+  archive:
+    desc: "Trigger an immediate on-demand Kafka topic archive Job to Ceph RGW S3"
+    preconditions:
+      - sh: 'test -f "{{.KUBECONFIG_FILE}}"'
+        msg: "Missing {{.KUBECONFIG_FILE}}. Run task ansible:get_kubeconfig_public first."
+    cmds:
+      - |
+        JOB_NAME="kafka-topic-archive-manual-$(date +%s)"
+        KUBECONFIG="{{.KUBECONFIG_FILE}}" kubectl -n data-kafka create job --from=cronjob/kafka-topic-archive "$JOB_NAME"
+        echo "Waiting for Kafka archive job $JOB_NAME to complete..."
+        KUBECONFIG="{{.KUBECONFIG_FILE}}" kubectl -n data-kafka wait --for=condition=complete --timeout=10m "job/$JOB_NAME"
+        KUBECONFIG="{{.KUBECONFIG_FILE}}" kubectl -n data-kafka logs "job/$JOB_NAME" -c export-topics
+        KUBECONFIG="{{.KUBECONFIG_FILE}}" kubectl -n data-kafka logs "job/$JOB_NAME" -c upload-s3
+
+  list_archives:
+    desc: "List archived Kafka topic segments and offset state in Ceph RGW s3://kafka-archive/"
+    preconditions:
+      - sh: 'test -f "{{.KUBECONFIG_FILE}}"'
+        msg: "Missing {{.KUBECONFIG_FILE}}. Run task ansible:get_kubeconfig_public first."
+    cmds:
+      - |
+        KUBECONFIG="{{.KUBECONFIG_FILE}}" kubectl -n data-kafka run "kafka-archive-ls-$$" --rm -i --restart=Never \
+          --labels="app.kubernetes.io/name=kafka-topic-archive" \
+          --image=public.ecr.aws/aws-cli/aws-cli:2.17.53 \
+          --env="AWS_ACCESS_KEY_ID=$(KUBECONFIG="{{.KUBECONFIG_FILE}}" kubectl -n data-kafka get secret kafka-archive -o jsonpath='{.data.AWS_ACCESS_KEY_ID}' | base64 -d)" \
+          --env="AWS_SECRET_ACCESS_KEY=$(KUBECONFIG="{{.KUBECONFIG_FILE}}" kubectl -n data-kafka get secret kafka-archive -o jsonpath='{.data.AWS_SECRET_ACCESS_KEY}' | base64 -d)" \
+          --env="AWS_DEFAULT_REGION=us-east-1" \
+          --env="AWS_EC2_METADATA_DISABLED=true" \
+          --command -- aws --endpoint-url="http://$(KUBECONFIG="{{.KUBECONFIG_FILE}}" kubectl -n data-kafka get cm kafka-archive -o jsonpath='{.data.BUCKET_HOST}'):$(KUBECONFIG="{{.KUBECONFIG_FILE}}" kubectl -n data-kafka get cm kafka-archive -o jsonpath='{.data.BUCKET_PORT}')" \
+          s3 ls "s3://$(KUBECONFIG="{{.KUBECONFIG_FILE}}" kubectl -n data-kafka get cm kafka-archive -o jsonpath='{.data.BUCKET_NAME}')/" --recursive

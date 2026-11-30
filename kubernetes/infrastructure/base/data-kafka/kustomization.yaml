@@ -4,8 +4,11 @@ resources:
   - namespace.yaml
   - kafka.yaml
   - kafkauser-visit-apps.yaml
+  - kafkauser-archive.yaml
   - clustersecretstore-k8s-kafka.yaml
   - topic-visits-requested.yaml
   - topic-visits-dlq.yaml
+  - objectbucketclaim.yaml
+  - cronjob-topic-archive.yaml
   - cilium-network-policy.yaml
 

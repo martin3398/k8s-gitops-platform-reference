@@ -1,0 +1,290 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: kafka-topic-archive
+  namespace: data-kafka
+spec:
+  schedule: "15 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 600
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: kafka-topic-archive
+            app.kubernetes.io/part-of: data-kafka
+        spec:
+          restartPolicy: OnFailure
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          volumes:
+            - name: archive-work
+              emptyDir: {}
+            - name: kafka-cluster-ca
+              secret:
+                secretName: kafka-cluster-ca-cert
+            - name: kafka-user-tls
+              secret:
+                secretName: kafka-archiver
+          initContainers:
+            - name: fetch-state
+              image: public.ecr.aws/aws-cli/aws-cli:2.17.53
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              env:
+                - name: AWS_DEFAULT_REGION
+                  value: us-east-1
+                - name: AWS_EC2_METADATA_DISABLED
+                  value: "true"
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: kafka-archive
+                      key: AWS_ACCESS_KEY_ID
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: kafka-archive
+                      key: AWS_SECRET_ACCESS_KEY
+                - name: BUCKET_NAME
+                  valueFrom:
+                    configMapKeyRef:
+                      name: kafka-archive
+                      key: BUCKET_NAME
+                - name: BUCKET_HOST
+                  valueFrom:
+                    configMapKeyRef:
+                      name: kafka-archive
+                      key: BUCKET_HOST
+                - name: BUCKET_PORT
+                  valueFrom:
+                    configMapKeyRef:
+                      name: kafka-archive
+                      key: BUCKET_PORT
+              volumeMounts:
+                - name: archive-work
+                  mountPath: /archive
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  mkdir -p /archive/state /archive/out /archive/tmp
+                  S3_ENDPOINT="http://${BUCKET_HOST}:${BUCKET_PORT}"
+
+                  # Verify bucket reachability before checking for prior state
+                  aws --endpoint-url "${S3_ENDPOINT}" s3 ls "s3://${BUCKET_NAME}/" >/dev/null
+
+                  if aws --endpoint-url "${S3_ENDPOINT}" s3 ls "s3://${BUCKET_NAME}/_state/offsets.tsv" >/dev/null 2>&1; then
+                    echo "Downloading existing offset state from s3://${BUCKET_NAME}/_state/offsets.tsv..."
+                    aws --endpoint-url "${S3_ENDPOINT}" s3 cp "s3://${BUCKET_NAME}/_state/offsets.tsv" /archive/state/offsets.tsv
+                  else
+                    echo "No existing offset state found; initializing empty state."
+                    : > /archive/state/offsets.tsv
+                  fi
+              resources:
+                requests:
+                  cpu: 25m
+                  memory: 64Mi
+                limits:
+                  cpu: 250m
+                  memory: 256Mi
+            - name: export-topics
+              image: edenhill/kcat:1.7.1
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              env:
+                - name: KAFKA_BOOTSTRAP
+                  value: kafka-kafka-bootstrap.data-kafka.svc.cluster.local:9093
+                - name: ARCHIVE_TOPICS
+                  value: "visits.requested visits.dead-letter"
+              volumeMounts:
+                - name: archive-work
+                  mountPath: /archive
+                - name: kafka-cluster-ca
+                  mountPath: /etc/kafka/ca
+                  readOnly: true
+                - name: kafka-user-tls
+                  mountPath: /etc/kafka/tls
+                  readOnly: true
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  RUN_DATE="$(date -u +%Y-%m-%d)"
+                  RUN_TS="$(date -u +%Y%m%d_%H%M%S)"
+                  printf 'RUN_DATE=%s\nRUN_TS=%s\n' "$RUN_DATE" "$RUN_TS" > /archive/state/run_meta.env
+
+                  cp /archive/state/offsets.tsv /archive/state/offsets.next.tsv
+                  rm -f /archive/state/has_updates
+
+                  kcat_tls() {
+                    kcat \
+                      -b "${KAFKA_BOOTSTRAP}" \
+                      -X security.protocol=SSL \
+                      -X ssl.ca.location=/etc/kafka/ca/ca.crt \
+                      -X ssl.certificate.location=/etc/kafka/tls/user.crt \
+                      -X ssl.key.location=/etc/kafka/tls/user.key \
+                      "$@"
+                  }
+
+                  for TOPIC in ${ARCHIVE_TOPICS}; do
+                    META_FILE="/archive/tmp/${TOPIC}.meta"
+                    TOPIC_NDJSON="/archive/tmp/${TOPIC}.ndjson"
+                    : > "$TOPIC_NDJSON"
+
+                    kcat_tls -L -t "$TOPIC" > "$META_FILE"
+                    PARTITIONS="$(awk '/^[[:space:]]*partition [0-9]+,/{sub(/,/, "", $2); print $2}' "$META_FILE" | sort -n)"
+
+                    if [ -z "$PARTITIONS" ]; then
+                      echo "WARNING: No partitions discovered for topic ${TOPIC}; skipping."
+                      continue
+                    fi
+
+                    TOPIC_COUNT=0
+                    for PART in $PARTITIONS; do
+                      START_OFFSET="$(awk -v t="$TOPIC" -v p="$PART" '$1==t && $2==p {print $3}' /archive/state/offsets.tsv)"
+                      if [ -z "$START_OFFSET" ]; then
+                        OFFSET_ARG="beginning"
+                      else
+                        OFFSET_ARG="$START_OFFSET"
+                      fi
+
+                      PART_TMP="/archive/tmp/${TOPIC}.p${PART}.ndjson"
+                      kcat_tls -C -e -q -J \
+                        -X auto.offset.reset=earliest \
+                        -t "$TOPIC" -p "$PART" -o "$OFFSET_ARG" > "$PART_TMP"
+
+                      if [ -s "$PART_TMP" ]; then
+                        cat "$PART_TMP" >> "$TOPIC_NDJSON"
+                        MAX_OFF="$(awk '
+                          match($0, /"partition":[0-9]+,"offset":[0-9]+/) {
+                            seg = substr($0, RSTART, RLENGTH)
+                            sub(/.*"offset":/, "", seg)
+                            off = seg + 0
+                            if (max == "" || off > max) max = off
+                          }
+                          END { if (max != "") print max }
+                        ' "$PART_TMP")"
+
+                        if [ -n "$MAX_OFF" ]; then
+                          NEXT_OFF="$((MAX_OFF + 1))"
+                          awk -v t="$TOPIC" -v p="$PART" -v n="$NEXT_OFF" '
+                            BEGIN { updated = 0 }
+                            $1==t && $2==p { print t "\t" p "\t" n; updated = 1; next }
+                            NF >= 3 { print $0 }
+                            END { if (!updated) print t "\t" p "\t" n }
+                          ' /archive/state/offsets.next.tsv > /archive/tmp/offsets.swap
+                          mv /archive/tmp/offsets.swap /archive/state/offsets.next.tsv
+                          touch /archive/state/has_updates
+                        fi
+
+                        PART_LINES="$(wc -l < "$PART_TMP")"
+                        TOPIC_COUNT="$((TOPIC_COUNT + PART_LINES))"
+                      fi
+                      rm -f "$PART_TMP"
+                    done
+
+                    if [ -s "$TOPIC_NDJSON" ]; then
+                      gzip -c "$TOPIC_NDJSON" > "/archive/out/${TOPIC}.ndjson.gz"
+                      echo "Exported ${TOPIC_COUNT} record(s) from ${TOPIC} ($(wc -c < "/archive/out/${TOPIC}.ndjson.gz") bytes gzipped)."
+                    else
+                      echo "No new records for topic ${TOPIC}."
+                    fi
+                    rm -f "$TOPIC_NDJSON" "$META_FILE"
+                  done
+              resources:
+                requests:
+                  cpu: 25m
+                  memory: 64Mi
+                limits:
+                  cpu: 250m
+                  memory: 256Mi
+          containers:
+            - name: upload-s3
+              image: public.ecr.aws/aws-cli/aws-cli:2.17.53
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              env:
+                - name: AWS_DEFAULT_REGION
+                  value: us-east-1
+                - name: AWS_EC2_METADATA_DISABLED
+                  value: "true"
+                - name: ARCHIVE_TOPICS
+                  value: "visits.requested visits.dead-letter"
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: kafka-archive
+                      key: AWS_ACCESS_KEY_ID
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: kafka-archive
+                      key: AWS_SECRET_ACCESS_KEY
+                - name: BUCKET_NAME
+                  valueFrom:
+                    configMapKeyRef:
+                      name: kafka-archive
+                      key: BUCKET_NAME
+                - name: BUCKET_HOST
+                  valueFrom:
+                    configMapKeyRef:
+                      name: kafka-archive
+                      key: BUCKET_HOST
+                - name: BUCKET_PORT
+                  valueFrom:
+                    configMapKeyRef:
+                      name: kafka-archive
+                      key: BUCKET_PORT
+              volumeMounts:
+                - name: archive-work
+                  mountPath: /archive
+                  readOnly: true
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  . /archive/state/run_meta.env
+                  S3_ENDPOINT="http://${BUCKET_HOST}:${BUCKET_PORT}"
+                  UPLOADED=0
+
+                  for TOPIC in ${ARCHIVE_TOPICS}; do
+                    SRC="/archive/out/${TOPIC}.ndjson.gz"
+                    if [ -s "$SRC" ]; then
+                      TARGET_KEY="topics/${TOPIC}/dt=${RUN_DATE}/${TOPIC}-${RUN_TS}.ndjson.gz"
+                      echo "Uploading ${SRC} to s3://${BUCKET_NAME}/${TARGET_KEY}..."
+                      aws --endpoint-url "${S3_ENDPOINT}" s3 cp "$SRC" "s3://${BUCKET_NAME}/${TARGET_KEY}"
+                      UPLOADED="$((UPLOADED + 1))"
+                    fi
+                  done
+
+                  if [ "$UPLOADED" -gt 0 ] && [ -f /archive/state/has_updates ]; then
+                    echo "Persisting updated offset state to s3://${BUCKET_NAME}/_state/offsets.tsv..."
+                    aws --endpoint-url "${S3_ENDPOINT}" s3 cp /archive/state/offsets.next.tsv "s3://${BUCKET_NAME}/_state/offsets.tsv"
+                  else
+                    echo "No new topic records exported; offset state unchanged."
+                  fi
+
+                  echo "Archive summary in s3://${BUCKET_NAME}/:"
+                  aws --endpoint-url "${S3_ENDPOINT}" s3 ls "s3://${BUCKET_NAME}/" --recursive | tail -n 20
+              resources:
+                requests:
+                  cpu: 25m
+                  memory: 64Mi
+                limits:
+                  cpu: 250m
+                  memory: 256Mi

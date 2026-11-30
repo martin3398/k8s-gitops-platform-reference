@@ -369,15 +369,57 @@
         - visit-gateway
         - visit-processor
         - kafka-exporter
+        - kafka-archiver
       changed_when: false
 
     - name: Verify Kafka user TLS Secrets exist
       ansible.builtin.shell: |
         set -euo pipefail
-        for user in visit-gateway visit-processor kafka-exporter; do
+        for user in visit-gateway visit-processor kafka-exporter kafka-archiver; do
           {{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }} -n data-kafka get secret "$user" -o json \
             | jq -e '.data["user.crt"] != null and .data["user.key"] != null and .data["ca.crt"] != null' >/dev/null
         done
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Wait for Kafka archive ObjectBucketClaim to be bound
+      ansible.builtin.command: >-
+        {{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }} -n data-kafka get
+        objectbucketclaims.objectbucket.io/kafka-archive
+        -o jsonpath='{.status.phase}'
+      register: kafka_obc_phase
+      changed_when: false
+      retries: 30
+      delay: 5
+      until: kafka_obc_phase.stdout == "Bound"
+
+    - name: Verify Kafka topic archive CronJob and OBC credentials exist
+      ansible.builtin.shell: |
+        set -euo pipefail
+        kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
+        "${kubectl[@]}" -n data-kafka get secret kafka-archive -o json \
+          | jq -e '.data["AWS_ACCESS_KEY_ID"] != null and .data["AWS_SECRET_ACCESS_KEY"] != null' >/dev/null
+        "${kubectl[@]}" -n data-kafka get cm kafka-archive -o json \
+          | jq -e '.data["BUCKET_NAME"] == "kafka-archive" and .data["BUCKET_HOST"] != null and .data["BUCKET_PORT"] != null' >/dev/null
+        "${kubectl[@]}" -n data-kafka get cronjob kafka-topic-archive >/dev/null
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Execute non-destructive Kafka topic archive verification job
+      ansible.builtin.shell: |
+        set -euo pipefail
+        kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
+        job_name="verify-kafka-archive-$(date +%s)"
+        cleanup() {
+          "${kubectl[@]}" -n data-kafka delete job "$job_name" --ignore-not-found >/dev/null 2>&1 || true
+        }
+        trap cleanup EXIT
+
+        "${kubectl[@]}" -n data-kafka create job --from=cronjob/kafka-topic-archive "$job_name"
+        "${kubectl[@]}" -n data-kafka wait --for=condition=complete --timeout=5m "job/$job_name"
+        "${kubectl[@]}" -n data-kafka logs "job/$job_name" -c upload-s3 | grep -Eq "Archive summary in s3://kafka-archive/|Persisting updated offset state|No new topic records exported"
       args:
         executable: /bin/bash
       changed_when: false
@@ -578,6 +620,7 @@
         "${kubectl[@]}" -n data-postgres get cnp postgres-isolation >/dev/null
         "${kubectl[@]}" -n data-kafka get cnp kafka-broker-isolation >/dev/null
         "${kubectl[@]}" -n data-kafka get cnp kafka-internal-clients-isolation >/dev/null
+        "${kubectl[@]}" -n data-kafka get cnp kafka-archive-isolation >/dev/null
         "${kubectl[@]}" -n openbao get cnp openbao-server-isolation >/dev/null
         "${kubectl[@]}" -n openbao get cnp openbao-snapshot-isolation >/dev/null
         "${kubectl[@]}" -n visit-web get cnp visit-ui-isolation >/dev/null
