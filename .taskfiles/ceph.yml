@@ -18,3 +18,25 @@ tasks:
         msg: "jq is required in PATH"
     cmds:
       - bash ansible/scripts/ceph_snapshot_drill.sh --kubeconfig "{{.KUBECONFIG_FILE}}"
+
+  loki_lifecycle:
+    desc: "Verify Loki S3 bucket lifecycle retention rule on Ceph RGW (loki-chunks)"
+    preconditions:
+      - sh: 'test -f "{{.KUBECONFIG_FILE}}"'
+        msg: "Missing {{.KUBECONFIG_FILE}}. Run task ansible:get_kubeconfig_public first."
+      - sh: 'command -v jq >/dev/null 2>&1'
+        msg: "jq is required in PATH"
+    cmds:
+      - bash ansible/scripts/ceph_loki_lifecycle.sh --kubeconfig "{{.KUBECONFIG_FILE}}"
+
+  osd_drill:
+    desc: "Run controlled Ceph OSD removal, disk wipe, and recovery drill (TASK-P2-06)"
+    deps:
+      - ":venv:check"
+    env:
+      ANSIBLE_CONFIG: "{{.ANSIBLE_CONFIG_FILE}}"
+    preconditions:
+      - sh: 'test -f "{{.INVENTORY}}"'
+        msg: "Missing ansible inventory file. Run task ansible:inventory first."
+    cmds:
+      - '{{.VENV_ANSIBLE_PLAYBOOK}} -i "{{.INVENTORY}}" ansible/playbooks/ceph-osd-drill.yml {{.CLI_ARGS}}'

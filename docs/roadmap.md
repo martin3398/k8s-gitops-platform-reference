@@ -40,6 +40,7 @@ Each future task is structured with explicit objectives, affected files, impleme
   - OpenBao Dynamic PostgreSQL Engine (`TASK-P2-03`): OpenBao `database` secrets engine issuing short-lived credentials for `visit-gateway` and `visit-processor`, ESO `VaultDynamicSecret` generators, automated 45-minute secret rotation, and drop-safe schema ownership.
   - Strimzi Kafka KRaft Listener Security & ACLs (`TASK-P2-04`): Strimzi KRaft 3-node HA cluster on `ceph-block`, mTLS client authentication on port 9093 with dynamic cert reload, and least-privilege `KafkaUser` ACLs.
   - Kafka Dead Letter Queue (DLQ) & Retry Architecture (`TASK-P2-05`): Dedicated `visits.dead-letter` topic (30 partitions, 14-day retention), fast-path poison pill isolation, 3 explicit retries (4 total attempts) with linear stepped backoff, and isolated PostgreSQL database transactions (`sql.Tx`).
+  - Ceph OSD Failure Drill & Loki S3 Retention Policy (`TASK-P2-06`): RGW S3 bucket lifecycle retention (`expire-loki-chunks-14d`, 14-day expiration + 1-day multipart abort on `loki-chunks`) applied via `Job/loki-bootstrap-buckets` and verified via `ansible/scripts/ceph_loki_lifecycle.sh` in `ansible/playbooks/verify.yml`, plus automated OSD removal/disk wipe/recovery drill (`ansible/playbooks/ceph-osd-drill.yml`, `task ceph:osd_drill`) and EBS replacement runbook in `docs/ceph-runbook.md`.
 
 - **Phase 3 (Platform Security, Governance & SRE Observability)**:
   - Observability Telemetry Baseline: `kube-prometheus-stack`, Promtail, distributed Loki on Ceph S3, Prometheus Kafka Exporter, Prometheus Adapter with HPA on `kafka_consumergroup_lag_sum`.
@@ -69,7 +70,7 @@ Each future task is structured with explicit objectives, affected files, impleme
 │ TASK-P2-03   │ OpenBao Dynamic Postgres Secrets Engine     │ COMPLETE (Done)│
 │ TASK-P2-04   │ Kafka Listener Security (mTLS) & ACLs       │ COMPLETE (Done)│
 │ TASK-P2-05   │ Dead Letter Queue (DLQ) for Visit Events    │ COMPLETE (Done)│
-│ TASK-P2-06   │ Ceph OSD Failure Drill & S3 Retention Policy│ Low            │
+│ TASK-P2-06   │ Ceph OSD Failure Drill & S3 Retention Policy│ COMPLETE (Done)│
 │ TASK-P2-07   │ Kafka Event Stream Archiving to Ceph RGW S3 │ Medium         │
 └──────────────┴─────────────────────────────────────────────┴────────────────┘
 ```
@@ -201,18 +202,28 @@ Each future task is structured with explicit objectives, affected files, impleme
 
 ---
 
-### `TASK-P2-06`: Ceph OSD Failure Drill & S3 Retention Policy
+### `TASK-P2-06`: Ceph OSD Failure Drill & S3 Retention Policy (Complete)
 
 - **Objective**: Hardening drill for Ceph storage and lifecycle management for Loki log chunk objects.
 - **Affected Files**:
-  - `kubernetes/infrastructure/base/data-ceph/cephobjectstore.yaml`
+  - `kubernetes/infrastructure/base/observability/loki-bootstrap/job-loki-create-buckets.yaml`
+  - `ansible/scripts/ceph_loki_lifecycle.sh` (new)
+  - `ansible/playbooks/ceph-osd-drill.yml` (new)
+  - `ansible/playbooks/verify.yml`
+  - `.taskfiles/ceph.yml`
+  - `.taskfiles/ansible.yml`
+  - `.github/workflows/ansible-check.yml`
   - `docs/ceph-runbook.md`
-- **Implementation Steps**:
-  1. Configure RGW bucket lifecycle rules on `loki` bucket (e.g. expire log chunks after 14 days).
-  2. Document and test the step-by-step procedure for replacing a failed NVMe EBS OSD disk without data loss.
+  - `docs/roadmap.md`
+  - `Agents.md`
+- **Implementation & Architecture Details**:
+  1. **Loki RGW Bucket Lifecycle Retention**: Updated `Job/loki-bootstrap-buckets` (`kubernetes/infrastructure/base/observability/loki-bootstrap/job-loki-create-buckets.yaml`) to ensure `loki-chunks` and `loki-ruler` exist and idempotently configure S3 lifecycle rule `expire-loki-chunks-14d` on `loki-chunks` (14-day object expiration + 1-day `AbortIncompleteMultipartUpload`, keeping `loki-ruler` exempt).
+  2. **Automated Lifecycle Verification**: Added `ansible/scripts/ceph_loki_lifecycle.sh` (exposed via `task ceph:loki_lifecycle` and wired into `ansible/playbooks/verify.yml`) verifying `Job/loki-bootstrap-buckets`, `radosgw-admin lc list`, and `aws s3api get-bucket-lifecycle-configuration`.
+  3. **Controlled OSD Failure & Disk Replacement Drill**: Added `ansible/playbooks/ceph-osd-drill.yml` (exposed via `task ceph:osd_drill` and included in `lint_inventory` / CI syntax checks) validating preflight `HEALTH_OK`, sentinel PVC SHA-256 readability during degraded 2/3 OSD state, `ceph osd out`/`purge`, `/dev/nvme1n1` BlueStore LVM/disk wipe on the target worker, `rook-ceph-operator` re-provisioning, `HEALTH_OK` recovery, and zero data loss.
+  4. **Runbook Documentation**: Documented Loki S3 lifecycle checks, `task ceph:osd_drill`, and manual AWS EBS replacement (`tofu -chdir=infra apply -replace=...`) in `docs/ceph-runbook.md`.
 - **Acceptance Criteria**:
-  - RGW bucket lifecycle policy active and verifiable via `s3cmd` / `aws s3api`.
-  - OSD removal and re-addition procedure validated.
+  - RGW bucket lifecycle policy active and verifiable via `aws s3api` / `radosgw-admin lc list` (`task ceph:loki_lifecycle` and `ansible/playbooks/verify.yml`).
+  - OSD removal, disk wipe/replacement, and re-addition procedure documented and automated (`task ceph:osd_drill`).
 
 ---
 

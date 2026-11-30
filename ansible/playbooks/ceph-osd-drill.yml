@@ -1,0 +1,419 @@
+---
+- name: Run Ceph OSD failure and NVMe EBS disk replacement drill (TASK-P2-06)
+  hosts: control_plane[0]
+  become: true
+  gather_facts: false
+  vars:
+    kubeconfig: /etc/rancher/rke2/rke2.yaml
+    rke2_kubectl_path: /var/lib/rancher/rke2/bin/kubectl
+    target_worker: worker-3
+    osd_device: /dev/nvme1n1
+    drill_namespace: "ceph-osd-drill"
+    recovery_retries: 60
+    recovery_delay: 10
+
+  tasks:
+    - name: Validate target_worker belongs to workers inventory group
+      ansible.builtin.assert:
+        that:
+          - target_worker in groups['workers']
+        fail_msg: "target_worker '{{ target_worker }}' must be in groups['workers'] ({{ groups['workers'] }})."
+
+    - name: Verify Ceph cluster is Ready and HEALTH_OK before drill
+      ansible.builtin.shell: |
+        set -euo pipefail
+        kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
+        "${kubectl[@]}" -n rook-ceph wait cephclusters.ceph.rook.io/rook-ceph --for=condition=Ready --timeout=5m
+        status_json="$("${kubectl[@]}" -n rook-ceph exec deploy/rook-ceph-tools -- ceph -s -f json)"
+        health="$(printf '%s' "$status_json" | jq -r '.health.status')"
+        num_osds="$(printf '%s' "$status_json" | jq -r '.osdmap.num_osds')"
+        num_up="$(printf '%s' "$status_json" | jq -r '.osdmap.num_up_osds')"
+        num_in="$(printf '%s' "$status_json" | jq -r '.osdmap.num_in_osds')"
+
+        if [ "$health" != "HEALTH_OK" ]; then
+          echo "ERROR: Ceph cluster must be HEALTH_OK before starting OSD drill (current=${health})" >&2
+          exit 1
+        fi
+        if [ "$num_osds" -lt 3 ] || [ "$num_up" -ne "$num_osds" ] || [ "$num_in" -ne "$num_osds" ]; then
+          echo "ERROR: Expected all >=3 OSDs up and in (total=${num_osds}, up=${num_up}, in=${num_in})" >&2
+          exit 1
+        fi
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Discover target OSD ID and deployment on {{ target_worker }}
+      ansible.builtin.shell: |
+        set -euo pipefail
+        kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
+        pods_json="$("${kubectl[@]}" -n rook-ceph get pods -l app=rook-ceph-osd -o json)"
+        osd_info="$(printf '%s' "$pods_json" | jq -cr --arg node "{{ target_worker }}" '
+          [ .items[] | select(.spec.nodeName == $node) ] | first // empty
+          | (.metadata.labels["ceph-osd-id"] // .metadata.labels["osd"] // (.metadata.name | capture("^rook-ceph-osd-(?<id>[0-9]+)-").id)) as $id
+          | {
+              pod: .metadata.name,
+              osd_id: $id,
+              deployment: ("rook-ceph-osd-" + $id)
+            }
+        ')"
+        if [ -z "$osd_info" ]; then
+          echo "ERROR: Could not find rook-ceph-osd pod scheduled on {{ target_worker }}" >&2
+          exit 1
+        fi
+        deployment_name="$(printf '%s' "$osd_info" | jq -r '.deployment')"
+        "${kubectl[@]}" -n rook-ceph get deployment "$deployment_name" >/dev/null
+        printf '%s\n' "$osd_info"
+      args:
+        executable: /bin/bash
+      register: target_osd_cmd
+      changed_when: false
+
+    - name: Parse target OSD metadata
+      ansible.builtin.set_fact:
+        target_osd: "{{ target_osd_cmd.stdout | from_json }}"
+        drill_id: "{{ lookup('pipe', 'date -u +%s') }}"
+
+    - name: Execute controlled OSD removal, disk wipe, and recovery drill with guaranteed cleanup
+      block:
+        - name: Provision ephemeral drill namespace, sentinel PVC, and write test payload
+          ansible.builtin.shell: |
+            set -euo pipefail
+            kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
+
+            cat <<'EOF' | "${kubectl[@]}" apply -f - >/dev/null
+            apiVersion: v1
+            kind: Namespace
+            metadata:
+              name: {{ drill_namespace }}
+              labels:
+                pod-security.kubernetes.io/enforce: baseline
+                pod-security.kubernetes.io/enforce-version: v1.30
+                pod-security.kubernetes.io/warn: baseline
+                pod-security.kubernetes.io/warn-version: v1.30
+            ---
+            apiVersion: v1
+            kind: PersistentVolumeClaim
+            metadata:
+              name: sentinel-pvc
+              namespace: {{ drill_namespace }}
+            spec:
+              accessModes:
+                - ReadWriteOnce
+              storageClassName: ceph-block
+              resources:
+                requests:
+                  storage: 1Gi
+            ---
+            apiVersion: v1
+            kind: Pod
+            metadata:
+              name: sentinel-writer
+              namespace: {{ drill_namespace }}
+            spec:
+              restartPolicy: Never
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 1000
+                runAsGroup: 1000
+                fsGroup: 1000
+                seccompProfile:
+                  type: RuntimeDefault
+              containers:
+                - name: writer
+                  image: busybox:1.36
+                  command:
+                    - sh
+                    - -c
+                    - |
+                      set -eu
+                      printf "ceph-osd-drill-%s\n" "{{ drill_id }}" > /data/sentinel.txt
+                      sync
+                      sha256sum /data/sentinel.txt | cut -d" " -f1
+                  resources:
+                    requests:
+                      cpu: 10m
+                      memory: 32Mi
+                    limits:
+                      cpu: 100m
+                      memory: 64Mi
+                  securityContext:
+                    allowPrivilegeEscalation: false
+                    readOnlyRootFilesystem: true
+                    capabilities:
+                      drop:
+                        - ALL
+                  volumeMounts:
+                    - name: data
+                      mountPath: /data
+              volumes:
+                - name: data
+                  persistentVolumeClaim:
+                    claimName: sentinel-pvc
+            EOF
+
+            "${kubectl[@]}" -n {{ drill_namespace }} wait pod/sentinel-writer --for=jsonpath='{.status.phase}'=Succeeded --timeout=180s >/dev/null
+            expected_sha="$("${kubectl[@]}" -n {{ drill_namespace }} logs pod/sentinel-writer | tr -d '\r\n')"
+            test -n "$expected_sha"
+            "${kubectl[@]}" -n {{ drill_namespace }} delete pod/sentinel-writer --wait=true --timeout=60s >/dev/null
+            printf '%s\n' "$expected_sha"
+          args:
+            executable: /bin/bash
+          register: sentinel_write_cmd
+          changed_when: true
+
+        - name: Record expected sentinel SHA-256 checksum
+          ansible.builtin.set_fact:
+            expected_sha: "{{ sentinel_write_cmd.stdout | trim }}"
+
+        - name: Scale down target OSD deployment ({{ target_osd.deployment }}) and mark osd.{{ target_osd.osd_id }} out
+          ansible.builtin.shell: |
+            set -euo pipefail
+            kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
+
+            "${kubectl[@]}" -n rook-ceph scale "deployment/{{ target_osd.deployment }}" --replicas=0
+            "${kubectl[@]}" -n rook-ceph wait pod "{{ target_osd.pod }}" --for=delete --timeout=120s || true
+            "${kubectl[@]}" -n rook-ceph exec deploy/rook-ceph-tools -- ceph osd out "osd.{{ target_osd.osd_id }}"
+          args:
+            executable: /bin/bash
+          changed_when: true
+
+        - name: Verify sentinel data remains readable in degraded (2/3 OSD) state
+          ansible.builtin.shell: |
+            set -euo pipefail
+            kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
+
+            cat <<'EOF' | "${kubectl[@]}" apply -f - >/dev/null
+            apiVersion: v1
+            kind: Pod
+            metadata:
+              name: sentinel-degraded-reader
+              namespace: {{ drill_namespace }}
+            spec:
+              restartPolicy: Never
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 1000
+                runAsGroup: 1000
+                fsGroup: 1000
+                seccompProfile:
+                  type: RuntimeDefault
+              containers:
+                - name: reader
+                  image: busybox:1.36
+                  command:
+                    - sh
+                    - -c
+                    - |
+                      set -eu
+                      sha256sum /data/sentinel.txt | cut -d" " -f1
+                  resources:
+                    requests:
+                      cpu: 10m
+                      memory: 32Mi
+                    limits:
+                      cpu: 100m
+                      memory: 64Mi
+                  securityContext:
+                    allowPrivilegeEscalation: false
+                    readOnlyRootFilesystem: true
+                    capabilities:
+                      drop:
+                        - ALL
+                  volumeMounts:
+                    - name: data
+                      mountPath: /data
+              volumes:
+                - name: data
+                  persistentVolumeClaim:
+                    claimName: sentinel-pvc
+            EOF
+
+            "${kubectl[@]}" -n {{ drill_namespace }} wait pod/sentinel-degraded-reader --for=jsonpath='{.status.phase}'=Succeeded --timeout=180s >/dev/null
+            degraded_sha="$("${kubectl[@]}" -n {{ drill_namespace }} logs pod/sentinel-degraded-reader | tr -d '\r\n')"
+            "${kubectl[@]}" -n {{ drill_namespace }} delete pod/sentinel-degraded-reader --wait=true --timeout=60s >/dev/null
+
+            if [ "$degraded_sha" != "{{ expected_sha }}" ]; then
+              echo "ERROR: Sentinel checksum mismatch during degraded state! expected={{ expected_sha }}, actual=${degraded_sha}" >&2
+              exit 1
+            fi
+          args:
+            executable: /bin/bash
+          changed_when: false
+
+        - name: Purge osd.{{ target_osd.osd_id }} from Ceph and remove Rook OSD deployment/prepare job
+          ansible.builtin.shell: |
+            set -euo pipefail
+            kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
+
+            "${kubectl[@]}" -n rook-ceph exec deploy/rook-ceph-tools -- ceph osd purge "osd.{{ target_osd.osd_id }}" --yes-i-really-mean-it
+            "${kubectl[@]}" -n rook-ceph delete "deployment/{{ target_osd.deployment }}" --ignore-not-found=true --wait=true
+            "${kubectl[@]}" -n rook-ceph delete "job/rook-ceph-osd-prepare-{{ target_worker }}" --ignore-not-found=true --wait=true
+          args:
+            executable: /bin/bash
+          changed_when: true
+
+        - name: Wipe {{ osd_device }} and stale Ceph LVM metadata on {{ target_worker }} to simulate disk replacement
+          ansible.builtin.shell: |
+            set -euo pipefail
+            test -b "{{ osd_device }}"
+
+            for dm in $(lsblk -ln -o NAME,TYPE "{{ osd_device }}" | awk '$2=="lvm" || $2=="crypt" {print $1}'); do
+              dmsetup remove -f "/dev/mapper/${dm}" || true
+            done
+
+            if command -v pvs >/dev/null 2>&1; then
+              for vg in $(pvs --noheadings -o vg_name "{{ osd_device }}" 2>/dev/null | xargs); do
+                vgremove -ff -y "$vg" || true
+              done
+              pvremove -ff -y "{{ osd_device }}" || true
+            fi
+
+            wipefs -a "{{ osd_device }}"
+            if command -v sgdisk >/dev/null 2>&1; then
+              sgdisk --zap-all "{{ osd_device }}" || true
+            fi
+            if command -v blkdiscard >/dev/null 2>&1; then
+              blkdiscard -f "{{ osd_device }}" || true
+            fi
+            dd if=/dev/zero of="{{ osd_device }}" bs=1M count=100 conv=fsync status=none
+            # BlueStore writes backup bdev labels at 1GiB, 10GiB, 100GiB, 1000GiB
+            dev_bytes="$(blockdev --getsize64 "{{ osd_device }}")"
+            for offset_mib in 1024 10240 102400 1024000; do
+              if [ "$(( (offset_mib + 1) * 1048576 ))" -le "$dev_bytes" ]; then
+                dd if=/dev/zero of="{{ osd_device }}" bs=1M count=1 seek="$offset_mib" conv=fsync status=none
+              fi
+            done
+            partprobe "{{ osd_device }}" || true
+            udevadm settle
+          args:
+            executable: /bin/bash
+          delegate_to: "{{ target_worker }}"
+          become: true
+          changed_when: true
+
+        - name: Restart rook-ceph-operator to discover wiped disk on {{ target_worker }}
+          ansible.builtin.shell: |
+            set -euo pipefail
+            kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
+            "${kubectl[@]}" -n rook-ceph rollout restart deployment/rook-ceph-operator
+            "${kubectl[@]}" -n rook-ceph rollout status deployment/rook-ceph-operator --timeout=5m
+          args:
+            executable: /bin/bash
+          changed_when: true
+
+        - name: Wait for replacement OSD pod to become Ready on {{ target_worker }}
+          ansible.builtin.shell: |
+            set -euo pipefail
+            kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
+            "${kubectl[@]}" -n rook-ceph get pods -l app=rook-ceph-osd -o json | jq -e --arg node "{{ target_worker }}" '
+              [.items[]
+                | select(.spec.nodeName == $node)
+                | select((.status.conditions // []) | any(.type == "Ready" and .status == "True"))]
+              | length >= 1
+            ' >/dev/null
+          args:
+            executable: /bin/bash
+          register: replacement_osd_wait
+          changed_when: false
+          retries: "{{ recovery_retries }}"
+          delay: "{{ recovery_delay }}"
+          until: replacement_osd_wait.rc == 0
+
+        - name: Wait for Ceph cluster to return to HEALTH_OK with all OSDs up and in
+          ansible.builtin.shell: |
+            set -euo pipefail
+            kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
+            status_json="$("${kubectl[@]}" -n rook-ceph exec deploy/rook-ceph-tools -- ceph -s -f json)"
+            health="$(printf '%s' "$status_json" | jq -r '.health.status')"
+            num_osds="$(printf '%s' "$status_json" | jq -r '.osdmap.num_osds')"
+            num_up="$(printf '%s' "$status_json" | jq -r '.osdmap.num_up_osds')"
+            num_in="$(printf '%s' "$status_json" | jq -r '.osdmap.num_in_osds')"
+            test "$health" = "HEALTH_OK"
+            test "$num_osds" -ge 3
+            test "$num_up" -eq "$num_osds"
+            test "$num_in" -eq "$num_osds"
+          args:
+            executable: /bin/bash
+          register: ceph_health_wait
+          changed_when: false
+          retries: "{{ recovery_retries }}"
+          delay: "{{ recovery_delay }}"
+          until: ceph_health_wait.rc == 0
+
+        - name: Verify sentinel PVC payload survived OSD replacement with zero data loss
+          ansible.builtin.shell: |
+            set -euo pipefail
+            kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
+
+            cat <<'EOF' | "${kubectl[@]}" apply -f - >/dev/null
+            apiVersion: v1
+            kind: Pod
+            metadata:
+              name: sentinel-recovered-reader
+              namespace: {{ drill_namespace }}
+            spec:
+              restartPolicy: Never
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 1000
+                runAsGroup: 1000
+                fsGroup: 1000
+                seccompProfile:
+                  type: RuntimeDefault
+              containers:
+                - name: reader
+                  image: busybox:1.36
+                  command:
+                    - sh
+                    - -c
+                    - |
+                      set -eu
+                      sha256sum /data/sentinel.txt | cut -d" " -f1
+                  resources:
+                    requests:
+                      cpu: 10m
+                      memory: 32Mi
+                    limits:
+                      cpu: 100m
+                      memory: 64Mi
+                  securityContext:
+                    allowPrivilegeEscalation: false
+                    readOnlyRootFilesystem: true
+                    capabilities:
+                      drop:
+                        - ALL
+                  volumeMounts:
+                    - name: data
+                      mountPath: /data
+              volumes:
+                - name: data
+                  persistentVolumeClaim:
+                    claimName: sentinel-pvc
+            EOF
+
+            "${kubectl[@]}" -n {{ drill_namespace }} wait pod/sentinel-recovered-reader --for=jsonpath='{.status.phase}'=Succeeded --timeout=180s >/dev/null
+            recovered_sha="$("${kubectl[@]}" -n {{ drill_namespace }} logs pod/sentinel-recovered-reader | tr -d '\r\n')"
+            if [ "$recovered_sha" != "{{ expected_sha }}" ]; then
+              echo "ERROR: Sentinel checksum mismatch after recovery! expected={{ expected_sha }}, actual=${recovered_sha}" >&2
+              exit 1
+            fi
+            printf '%s\n' "$recovered_sha"
+          args:
+            executable: /bin/bash
+          register: sentinel_recovered_cmd
+          changed_when: false
+
+        - name: Log OSD replacement drill summary
+          ansible.builtin.debug:
+            msg:
+              - "Target Worker: {{ target_worker }} ({{ osd_device }})"
+              - "Replaced OSD: osd.{{ target_osd.osd_id }} ({{ target_osd.deployment }})"
+              - "Sentinel SHA-256 Verified (degraded + recovered): {{ sentinel_recovered_cmd.stdout | trim }}"
+              - "Cluster Status: HEALTH_OK (all OSDs up and in)"
+
+      always:
+        - name: Clean up ephemeral OSD drill namespace and sentinel PVC
+          ansible.builtin.command: >-
+            {{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }}
+            delete namespace {{ drill_namespace }} --ignore-not-found=true --wait=true --timeout=120s
+          changed_when: true

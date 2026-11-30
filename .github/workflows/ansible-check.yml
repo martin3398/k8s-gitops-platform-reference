@@ -58,4 +58,5 @@ jobs:
           ansible-playbook -i "localhost," --syntax-check ansible/playbooks/flux-bootstrap.yml
           ansible-playbook -i "localhost," --syntax-check ansible/playbooks/openbao-bootstrap.yml
           ansible-playbook -i "localhost," --syntax-check ansible/playbooks/restore-drill.yml
+          ansible-playbook -i "localhost," --syntax-check ansible/playbooks/ceph-osd-drill.yml
           ansible-playbook -i "localhost," --syntax-check ansible/playbooks/verify.yml

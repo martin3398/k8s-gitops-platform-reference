@@ -4,6 +4,7 @@
   become: true
   gather_facts: false
   vars:
+    ansible_aws_ssm_timeout: 600
     kubeconfig: /etc/rancher/rke2/rke2.yaml
     rke2_kubectl_path: /var/lib/rancher/rke2/bin/kubectl
     expected_node_count: 6
@@ -109,6 +110,13 @@
         --kubeconfig {{ kubeconfig }}
       changed_when: false
 
+    - name: Verify Loki S3 bucket lifecycle retention policy on Ceph RGW
+      ansible.builtin.script: >-
+        {{ playbook_dir }}/../scripts/ceph_loki_lifecycle.sh
+        --kubectl {{ rke2_kubectl_path }}
+        --kubeconfig {{ kubeconfig }}
+      changed_when: false
+
     - name: Wait for Velero ObjectBucketClaim to be bound
       ansible.builtin.command: >-
         {{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }} -n velero get
@@ -127,7 +135,7 @@
         --for=condition=Ready --timeout=5m
       changed_when: false
 
-    - name: Verify Velero BSL, CSI snapshots, hooks, and non-destructive namespace restore drill (TASK-P4-04)
+    - name: Verify Velero BSL, CSI snapshots, hooks, and non-destructive namespace restore drill
       ansible.builtin.script: >-
         {{ playbook_dir }}/../scripts/velero_restore_drill.sh
         --kubectl {{ rke2_kubectl_path }}
@@ -595,7 +603,7 @@
         executable: /bin/bash
       changed_when: false
 
-    - name: Verify Pod Security Standards namespace labels (TASK-P4-03)
+    - name: Verify Pod Security Standards namespace labels
       ansible.builtin.shell: |
         set -euo pipefail
         kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
@@ -628,7 +636,7 @@
         executable: /bin/bash
       changed_when: false
 
-    - name: Verify Kyverno policies are configured in Enforce mode (TASK-P4-03)
+    - name: Verify Kyverno policies are configured in Enforce mode
       ansible.builtin.shell: |
         set -euo pipefail
         kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
@@ -647,7 +655,7 @@
         executable: /bin/bash
       changed_when: false
 
-    - name: Verify Kyverno rejects creation of unlabelled namespace (TASK-P4-03)
+    - name: Verify Kyverno rejects creation of unlabelled namespace
       ansible.builtin.shell: |
         set -euo pipefail
         kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
@@ -673,7 +681,7 @@
         executable: /bin/bash
       changed_when: false
 
-    - name: Verify Pod Security admission webhook rejects non-compliant pods (TASK-P4-03)
+    - name: Verify Pod Security admission webhook rejects non-compliant pods
       ansible.builtin.shell: |
         set -euo pipefail
         kubectl=({{ rke2_kubectl_path }} --kubeconfig {{ kubeconfig }})
@@ -705,7 +713,7 @@
         executable: /bin/bash
       changed_when: false
 
-- name: Verify RKE2 etcd automated snapshot configuration and drill (TASK-P4-02)
+- name: Verify RKE2 etcd automated snapshot configuration and drill
   hosts: control_plane
   become: true
   gather_facts: false

@@ -103,6 +103,7 @@ def build_inventory(payload: Dict[str, Any], region: str, ssm_bucket: str) -> st
         "    ansible_connection: amazon.aws.aws_ssm",
         "    ansible_aws_ssm_region: {}".format(region),
         "    ansible_aws_ssm_bucket_name: {}".format(ssm_bucket),
+        "    ansible_aws_ssm_timeout: 600",
         "    kube_api_internal_endpoint: {}".format(kube_api_internal_endpoint),
         "    kube_api_public_endpoint: {}".format(kube_api_public_endpoint),
         "    ingress_public_endpoint: {}".format(ingress_public_endpoint),

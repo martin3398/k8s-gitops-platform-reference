@@ -1,7 +1,7 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: loki-create-buckets
+  name: loki-bootstrap-buckets
   namespace: rook-ceph
 spec:
   backoffLimit: 3
@@ -12,6 +12,13 @@ spec:
       containers:
         - name: awscli
           image: public.ecr.aws/aws-cli/aws-cli:2.17.53
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
           env:
             - name: AWS_DEFAULT_REGION
               value: us-east-1
@@ -32,12 +39,12 @@ spec:
               deadline_epoch="$((start_epoch + deadline_seconds))"
 
               fail() {
-                printf 'loki-create-buckets: %s\n' "$*" >&2
+                printf 'loki-bootstrap-buckets: %s\n' "$*" >&2
                 exit 1
               }
 
               log() {
-                printf 'loki-create-buckets: %s\n' "$*"
+                printf 'loki-bootstrap-buckets: %s\n' "$*"
               }
 
               log "waiting for Loki credentials secret volume"
@@ -68,7 +75,26 @@ spec:
                 fi
               done
 
-              log "bucket bootstrap completed"
+              log "applying 14-day S3 lifecycle retention policy on bucket loki-chunks"
+              aws --endpoint-url "$AWS_ENDPOINT_URL" s3api put-bucket-lifecycle-configuration \
+                --bucket loki-chunks \
+                --lifecycle-configuration '{
+                  "Rules": [
+                    {
+                      "ID": "expire-loki-chunks-14d",
+                      "Filter": { "Prefix": "" },
+                      "Status": "Enabled",
+                      "Expiration": { "Days": 14 },
+                      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 1 }
+                    }
+                  ]
+                }'
+
+              log "verifying active lifecycle configuration on loki-chunks"
+              aws --endpoint-url "$AWS_ENDPOINT_URL" s3api get-bucket-lifecycle-configuration \
+                --bucket loki-chunks
+
+              log "bucket bootstrap and lifecycle configuration completed"
       volumes:
         - name: loki-s3-credentials
           secret:

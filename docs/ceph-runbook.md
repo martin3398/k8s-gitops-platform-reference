@@ -235,7 +235,103 @@ Rook-Ceph RBD supports instantaneous Copy-on-Write (CoW) snapshots via the Kuber
    - Point the workload's `claimName` to the restored PVC (or recreate the PVC with the restored volume) and scale the workload back up.
    - Delete temporary `VolumeSnapshot` objects once the upgrade is confirmed healthy so Ceph RBD snapshot layers are reclaimed.
 
+## Loki S3 Bucket Lifecycle Retention (`TASK-P2-06`)
+
+Loki stores log chunks in `s3://loki-chunks/` and alerting/recording rules in `s3://loki-ruler/` on `rook-ceph-rgw-ceph-objectstore.rook-ceph.svc:80`. Although Loki's compactor enforces `limits_config.retention_period: 24h`, an RGW S3 bucket lifecycle policy provides storage-layer protection on `loki-chunks` so orphaned chunks or aborted multipart uploads cannot exhaust the 5 GiB worker NVMe OSDs.
+
+- **Managed By**: `Job/loki-bootstrap-buckets` (`kubernetes/infrastructure/base/observability/loki-bootstrap/job-loki-create-buckets.yaml`)
+- **Rule `expire-loki-chunks-14d`** (applied to `loki-chunks` only; `loki-ruler` is intentionally excluded):
+  - `Status`: `Enabled`
+  - `Expiration.Days`: `14`
+  - `AbortIncompleteMultipartUpload.DaysAfterInitiation`: `1`
+- **Verification**:
+  - Run `task ceph:loki_lifecycle` (or `task ansible:verify` via `ansible/scripts/ceph_loki_lifecycle.sh`).
+  - Inspect directly via RGW CLI:
+    ```bash
+    kubectl -n rook-ceph exec deploy/rook-ceph-tools -- radosgw-admin --rgw-zone=ceph-objectstore lc list
+    ```
+  - Or verify S3 API output from an ephemeral AWS CLI pod using `loki-s3-credentials`:
+    ```bash
+    aws --endpoint-url http://rook-ceph-rgw-ceph-objectstore.rook-ceph.svc:80 \
+      s3api get-bucket-lifecycle-configuration --bucket loki-chunks
+    ```
+
+## Failed NVMe EBS OSD Disk Replacement (`TASK-P2-06`)
+
+Each worker (`worker-1`, `worker-2`, `worker-3`) attaches an encrypted `gp3` EBS volume (`aws_ebs_volume.worker_ceph_osd` in `infra/compute.tf`) at `/dev/sdf`, exposed on EC2 Nitro as `/dev/nvme1n1` and consumed by Rook via `devicePathFilter: ^/dev/nvme1n1$`.
+
+Because `replicapool` uses `failureDomain: host` with `replicated.size: 3` (default `min_size: 2`) and `ceph-objectstore` uses `metadataPool` `size: 3` + `dataPool` EC `2+1`, losing **1 OSD / worker disk** puts PGs into `active+undersized+degraded` while keeping all block volumes and RGW buckets online for reads and writes with zero data loss.
+
+### Automated Controlled Drill (`task ceph:osd_drill`)
+
+> [!WARNING]
+> Running the OSD drill intentionally removes and wipes one worker OSD (`worker-3` by default), temporarily placing Ceph into `HEALTH_WARN` until rebuild completes. Do not run during active maintenance on another worker.
+
+```bash
+# Default target (worker-3)
+task ceph:osd_drill
+
+# Optional: target a specific worker
+task ceph:osd_drill -- -e target_worker=worker-2
+```
+
+`ansible/playbooks/ceph-osd-drill.yml` performs a preflight `HEALTH_OK` check, writes a SHA-256 sentinel payload to an ephemeral `ceph-block` PVC, scales down and marks the target OSD `out`, verifies the sentinel PVC remains readable while degraded, purges the OSD, wipes `/dev/nvme1n1` (including Ceph BlueStore LVM/device-mapper holders), restarts `rook-ceph-operator` to re-provision the disk, waits for `HEALTH_OK` (3/3 OSDs `up`/`in`), and verifies the sentinel checksum matches.
+
+### Manual Recovery Procedure (Real EBS Disk Failure)
+
+1. **Identify the Failed OSD, Worker Node, and PGs**:
+   ```bash
+   kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph status
+   kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph osd tree
+   kubectl -n rook-ceph get pods -l app=rook-ceph-osd -o wide
+   ```
+   Confirm no PGs are `inactive` or `incomplete` (`ceph pg stat`) before modifying CRUSH state.
+
+2. **Scale Down and Purge the Failed OSD**:
+   ```bash
+   OSD_ID="<id>"
+   TARGET_NODE="<worker-name>"
+
+   kubectl -n rook-ceph scale "deployment/rook-ceph-osd-${OSD_ID}" --replicas=0
+   kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph osd out "osd.${OSD_ID}"
+   kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph osd purge "osd.${OSD_ID}" --yes-i-really-mean-it
+   kubectl -n rook-ceph delete "deployment/rook-ceph-osd-${OSD_ID}" --ignore-not-found
+   kubectl -n rook-ceph delete "job/rook-ceph-osd-prepare-${TARGET_NODE}" --ignore-not-found
+   ```
+
+3. **Replace the Failed AWS EBS Volume via OpenTofu** *(or wipe existing disk if reusing)*:
+   ```bash
+   # Replace only the affected worker's EBS volume and attachment without replacing the EC2 instance:
+   tofu -chdir=infra apply \
+     -replace="aws_ebs_volume.worker_ceph_osd[\"${TARGET_NODE}\"]" \
+     -replace="aws_volume_attachment.worker_ceph_osd[\"${TARGET_NODE}\"]"
+   ```
+   If reusing an existing disk after a logical/LVM failure instead of replacing the EBS volume, connect to `${TARGET_NODE}` and clear BlueStore LVM signatures plus primary and backup BlueStore labels (`4 KiB`, `1 GiB`, `10 GiB`, `100 GiB`, `1000 GiB`) so `ceph-volume` and `expand-bluefs` accept the disk cleanly:
+   ```bash
+   for dm in $(lsblk -ln -o NAME,TYPE /dev/nvme1n1 | awk '$2=="lvm" || $2=="crypt" {print $1}'); do
+     sudo dmsetup remove -f "/dev/mapper/${dm}" || true
+   done
+   sudo wipefs -a /dev/nvme1n1
+   sudo sgdisk --zap-all /dev/nvme1n1
+   sudo blkdiscard -f /dev/nvme1n1 || true
+   sudo dd if=/dev/zero of=/dev/nvme1n1 bs=1M count=100 conv=fsync status=none
+   dev_bytes="$(sudo blockdev --getsize64 /dev/nvme1n1)"
+   for offset_mib in 1024 10240 102400 1024000; do
+     if [ "$(( (offset_mib + 1) * 1048576 ))" -le "$dev_bytes" ]; then
+       sudo dd if=/dev/zero of=/dev/nvme1n1 bs=1M count=1 seek="$offset_mib" conv=fsync status=none
+     fi
+   done
+   sudo partprobe /dev/nvme1n1 && sudo udevadm settle
+   ```
+
+4. **Trigger Rook OSD Re-Provisioning & Verify Recovery**:
+   ```bash
+   kubectl -n rook-ceph rollout restart deployment/rook-ceph-operator
+   kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph -w
+   ```
+   Confirm `ceph -s` returns `health: HEALTH_OK` with `3 osds: 3 up, 3 in` and all PGs `active+clean`.
+
 ## Roadmap & Hardening Tasks
 
-- **OSD Failure Drills & RGW Retention (`TASK-P2-06`)**: Document and test worker disk replacement workflows, and configure object expiration lifecycle rules on the `loki` S3 bucket.
+- **OSD Failure Drills & RGW Retention (`TASK-P2-06`)**: Implemented (`Job/loki-bootstrap-buckets` 14-day lifecycle rule on `loki-chunks`, `ansible/scripts/ceph_loki_lifecycle.sh`, `ansible/playbooks/ceph-osd-drill.yml`, `task ceph:loki_lifecycle`, `task ceph:osd_drill`, and `ansible/playbooks/verify.yml`).
 - **Rook-Ceph CSI VolumeSnapshotClass & Snapshot Drill (`TASK-P4-01`)**: Implemented (`VolumeSnapshotClass/ceph-block-snapshot`, `ansible/scripts/ceph_snapshot_drill.sh`, `task ceph:snapshot_drill`, and `ansible/playbooks/verify.yml`).

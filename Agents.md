@@ -78,14 +78,13 @@ Exit criteria:
 Current state:
 1. OpenBao baseline implemented (3 pods, Raft on Ceph, ESO synced; unsealing automated via Ansible; `TASK-P3-02` completed with scheduled Raft snapshots to Ceph RGW `s3://openbao-backups/` and restore automation).
 2. Kafka baseline implemented with Strimzi in KRaft mode (3 brokers on Ceph), Transactional Dead Letter Queue (`TASK-P3-06` completed with `visits.dead-letter`, fast-path poison isolation, `sql.Tx` DB transactions, and 3-retry schedule), and Mutual TLS Listener Security & ACLs (`TASK-P3-05` completed with X.509 mTLS on port 9093, least-privilege `KafkaUser` ACLs, and ESO automated secret projection).
-3. Ceph baseline implemented with `ceph-block` as default StorageClass.
+3. Ceph baseline implemented with `ceph-block` as default StorageClass; `TASK-P2-06` completed with 14-day S3 bucket lifecycle retention on `loki-chunks` (`Job/loki-bootstrap-buckets`, `ansible/scripts/ceph_loki_lifecycle.sh`), automated OSD removal/disk-wipe/recovery drill (`ansible/playbooks/ceph-osd-drill.yml`, `task ceph:osd_drill`), and failed EBS OSD replacement runbook (`docs/ceph-runbook.md`).
 4. Postgres implemented with CloudNativePG (3 instances on Ceph) + continuous WAL archiving and daily base backups to Ceph RGW (`TASK-P3-01` completed).
 5. Distributed Loki on Ceph S3 RGW and custom metric autoscaling on Kafka lag.
 6. OpenBao Dynamic Postgres Secrets Engine (`TASK-P3-04` completed with `database` secrets engine, dynamic roles `visit-gateway` and `visit-processor` with 1h TTL, ESO `VaultDynamicSecret` generators in `visit-web` and `visit-processing`, and automated lease revocation).
 
-Phase 3 hardening backlog (see `docs/roadmap.md` for task specs):
-- `TASK-P3-07`: Ceph OSD failure drills and Loki S3 retention lifecycle rules.
-- `TASK-P3-08`: Kafka event stream archiving to Ceph RGW S3.
+Phase 2/3 remaining backlog (see `docs/roadmap.md` for task specs):
+- `TASK-P2-07`: Kafka event stream archiving to Ceph RGW S3.
 
 
 Exit criteria per tool:
@@ -103,7 +102,7 @@ Current state:
 5. Automated Postgres backup & PITR restore drill completed (`TASK-P4-03` in `docs/roadmap.md`): non-destructive Barman PITR recovery drill (`ansible/playbooks/restore-drill.yml`, `cluster-restore-test.yaml`, `task postgres:restore_drill`) validating `visits` consistency against Ceph RGW `s3://postgres-backups/`.
 6. Velero cluster-wide DR & CSI volume snapshot orchestration completed (`TASK-P4-04` in `docs/roadmap.md`): Velero v1.16 on Ceph RGW `s3://velero/`, native `EnableCSI` snapshots (`ceph-block-snapshot`), daily `Schedule/platform-daily`, and automated restore drill (`ansible/scripts/velero_restore_drill.sh`, `task velero:restore_drill`, `ansible/playbooks/verify.yml`).
 
-Phase 4 remaining backlog: none — all Phase 4 BC/DR tasks are complete (see `docs/roadmap.md` for remaining Phase 2 backlog items `TASK-P2-06` and `TASK-P2-07`).
+Phase 4 remaining backlog: none — all Phase 4 BC/DR tasks are complete (see `docs/roadmap.md` for the single remaining Phase 2 backlog item `TASK-P2-07`).
 
 Exit criteria:
 - Policy violations are blocked in admission.
